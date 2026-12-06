@@ -20,6 +20,7 @@ app.py —— 《战术小队》排队监控 · 图形界面
 """
 
 import json
+import math
 import os
 import queue
 import re
@@ -86,6 +87,232 @@ ctk.set_default_color_theme("blue")
 
 
 
+
+# ============================================================
+# 使用说明（单一内容源）
+# 四区帮助弹窗与 tools/gen_manual.py 生成的「使用说明.txt」都取自这里，
+# 改说明只改这一处，保证界面与文档永远一致。
+# ============================================================
+HELP_TEXTS = {
+    "status": (
+        "顶部状态区",
+        """【状态灯与文字】
+  已停止 / 监控中，右侧小圆点颜色同步变化。
+
+【当前排队人数】
+  程序每轮 OCR 读到的名次。读不到时显示 --。
+
+【0/0 橙色显示】
+  社区服换图、炸服时排队界面会变成 0/0，队列已卡死。
+  识别到 0/0（或只框名次时的裸 0）会显示橙色 0/0：
+    · 连续 2 次读到才推送「⚠️ 排队已断开」，避免 OCR 抖动误报；
+    · 疑似异常期间用 60 秒短间隔复查；
+    · 报警一次后不再重复，读到正常名次（≥1）自动重置；
+    · 报警后继续监控，队列自己恢复就不用管；
+    · 只报警，不模拟键鼠、不自动重排。
+
+【手动 标记】
+  用「确定」提交手改人数后，人数旁会出现橙色「手动」。
+  本次读数按你填的值参与提醒与间隔计算，下一轮 OCR 结果会覆盖它，
+  标记随之消失。
+
+【下次检查倒计时】
+  距离下一轮截图识别的剩余时间。间隔由人数档位决定：
+  人多 15 分钟、其余档位默认 1 分钟（可在配置面板改）。
+"""),
+    "controls": (
+        "中部控制区",
+        """【▶ 开始监控】
+  按当前配置启动后台线程。启动前会自动保存一次配置。
+
+【⏸ 停止监控】
+  立即中断当前等待。游戏里进服、到 1 号位、队列卡死报警都不会自动停止，
+  只有「检测到已进入服务器」才会自动停止。
+
+【🔲 框选排队区域】
+  1. 进游戏，停在能看到「队列：12 / 13」的排队界面；
+  2. 点按钮，主窗口会自动隐藏、屏幕变暗；
+  3. 按住左键只框住斜杠前面那个名次数字，松开即自动回填。
+  注意：框窄不框宽。把「队列：」或「/ 13」框进来会识别成 77 之类。
+
+【🔲 框选继续按钮】
+  框住右下角「继续」两个字。命中即为已进入服务器，推送并停止。
+  这个检测每轮都做，0/0 轮也会做。
+
+【💾 保存配置】
+  校验通过后写入 config.json。坐标没框选会提示先框选。
+
+【窗口尺寸】
+  主窗口尺寸已固定，禁止拖拽缩放，但可以拖标题栏移动。
+  被 Win+↑ 或双击标题栏放大时会自动还原。
+"""),
+    "push": (
+        "推送设置",
+        """【推送方式】
+  meow        鸿蒙 MeoW，填昵称即可
+  bark        苹果 iOS，填专属推送地址
+  serverchan  安卓 / 微信，填 Server酱 SendKey
+  custom      自定义 Webhook（飞书 / 钉钉 / 自建服务）
+
+【MeoW 昵称】
+  填 App 里显示的昵称。坑：昵称写错时接口仍返回 HTTP 200，
+  真正的失败信息在 JSON 的 data 字段里，程序会双重校验并在日志写明原因。
+
+【Bark 地址】
+  形如 https://api.day.app/你的Key/ ，整段粘贴即可，结尾斜杠会自动补。
+
+【Server酱 Key】
+  SCT 开头的 SendKey，在 sct.ftqq.com 登录后复制。
+
+【自定义 Webhook】
+  填能接收 POST JSON {"title": "...", "content": "..."} 的地址。
+  注意：飞书/钉钉官方机器人要的是 {"msg_type","content"} 格式，
+  与本程序不同，需要自己中转一层；只要 200 即视为成功。
+
+【占位符防坑】
+  昵称/Key 还是「你的昵称」「你的SendKey」「YOUR_BARK_KEY」时不会发送，
+  日志会提示先去填写，避免把测试消息推到别人那里。
+
+【测试推送】
+  填好后点「🧪 测试推送」立即发一条，日志会写明成功或失败原因。
+"""),
+    "area": (
+        "推送文案 与 识别区域",
+        """【推送标题 / 推送内容】
+  支持 {count} 占位符，发送时替换成当前人数。
+  例：「当前排队位置：{count}，请及时确认！」。
+
+【排队区域】
+  必填。点「🔲 框选名次」，只框住斜杠前面那个名次数字。
+  框窄不框宽：把「队列：」或「/ 13」框进来会识别成 77 之类。
+
+【继续按钮】
+  推荐填。框住右下角「继续」两个字，命中即判定已进入服务器。
+  这个检测每轮都做，0/0 断开轮也会做。
+
+【坐标相对游戏窗口】
+  勾选后窗口移动会自动跟随。用法：先框选拿到绝对坐标，
+  再点「按当前窗口换算」转成相对偏移，最后保存。
+
+【间隔（按触发条件命名）】
+  > 15 人     人数大于 15 时的检查间隔，默认 15 分钟
+  11~15 人    默认 1 分钟
+  5~10 人     默认 1 分钟
+  1~4 人      默认 1 分钟
+  识别失败    截屏/OCR 读不到数字时的重试间隔，默认 1 分钟
+  读到 0/0    识别到 0（疑似队列卡死）时的复查间隔，默认 1 分钟（最小 5 秒）
+
+【间隔单位】
+  在人数档位输入框的下方，可切换「秒 / 分钟」，切换时上面的数值就地换算。
+  config.json 始终以秒保存，分钟支持一位小数（1.5 分钟 = 90 秒）。
+  保存时校验：换算后至少 1 秒，「读到 0/0」至少 5 秒，非法输入拒绝保存。
+  改完点旁边的「确定」：立即保存并让运行中的监控重新检查队列，
+  下次检查倒计时按新间隔重新开始倒数。
+"""),
+    "log": (
+        "底部日志区",
+        """【日志文件】
+  运行日志同时写入程序目录下的 squad_queue.log，
+  界面只显示最近内容，历史请直接看这个文件。
+
+【常见排错】
+  识别失败：确认游戏是「无边框窗口化」，独占全屏截不到图；
+            再确认框选范围只含数字。
+  识别成 77 之类：框太宽，把「队列：」或「/ 13」框进来了，重新框小一点。
+  推送失败：日志会写 HTTP 状态码和接口返回的具体原因；
+            MeoW 常见是昵称写错（接口仍返回 200，但 data=false）。
+  0/0 报警：连续 2 次读到 0 才提醒，属于队列卡死，需手动退回主菜单重排。
+  手动修正：填人数后点「确定」，会立即按该值重算间隔并重启倒计时；
+            若没反应，确认监控处于「监控中」。
+
+【清空】
+  只清空界面显示，不影响日志文件。
+"""),
+}
+
+MANUAL_HEADER = """================================================================
+        《战术小队》排队监控  ·  新手使用说明
+================================================================
+
+⚠️ 免责声明：本程序仅通过 Windows 截屏接口读取画面，不修改游戏内存/
+文件，不使用任何违规注入。但使用本工具仍需自行承担账号风险，请遵守
+所在服务器规则。
+
+（首次启动程序会弹出免责声明，点「是」表示同意并继续，点「否」直接退出。）
+
+----------------------------------------------------------------
+这是什么
+----------------------------------------------------------------
+一个给 Squad 排队玩家用的小工具：
+定时截屏识别你的排队名次，人快排到时用手机提醒你。
+识别全程在本机完成，不读游戏内存、不注入游戏、不修改游戏文件。
+
+首次使用只需两步：框选排队区域 → 开始监控。
+手机推送是可选项，在「推送设置」里配好并点「测试推送」即可。
+
+界面每个功能区右上角都有一个「?」，点开只显示该区的说明；
+下面按界面上的分区整理，内容与弹窗完全一致。
+"""
+
+MANUAL_FOOTER = """
+----------------------------------------------------------------
+小彩蛋
+----------------------------------------------------------------
+双击界面左上角「SQUAD QUEUE WATCHER」标题试试 👀
+
+----------------------------------------------------------------
+目录结构
+----------------------------------------------------------------
+app.py                  图形界面主程序（推荐入口）
+squad_queue_watcher.py  核心逻辑 + 命令行入口
+config.json             首次运行自动生成（界面里改就行）
+启动界面.bat            双击启动图形界面
+tools/                  框选/采样等小工具
+assets/                 进服界面参考图（SIFT 匹配用）
+tests/                  单元测试（pytest）
+README.md               更详细的文档
+================================================================
+"""
+
+
+INTERVAL_MIN_SECONDS = {"queue_dead_recheck": 5}
+
+
+def sec_to_unit_text(seconds, unit):
+    """秒 -> 显示文本。unit 取 "sec" 或 "min"；分钟保留一位小数。"""
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if unit == "min":
+        return "%g" % round(seconds / 60.0, 1)
+    return str(seconds)
+
+
+def unit_text_to_sec(text, unit, key=None, label=None):
+    """显示文本 -> 秒。非法输入抛 ValueError。
+
+    unit 取 "sec" 或 "min"；分钟允许一位小数（1.5 分钟 = 90 秒）。
+    key 用于确定最小秒数（queue_dead_recheck 至少 5 秒，其余至少 1 秒）。
+    """
+    raw = str(text or "").strip()
+    label = label or key or "间隔"
+    if not raw:
+        raise ValueError("%s 不能为空" % label)
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError("%s 必须是数字，当前填的是 %r" % (label, raw))
+    if value <= 0:
+        raise ValueError("%s 必须大于 0" % label)
+    seconds = int(round(value * 60)) if unit == "min" else int(round(value))
+    minimum = INTERVAL_MIN_SECONDS.get(key, 1)
+    if seconds < minimum:
+        raise ValueError("%s 至少 %d 秒，当前换算后是 %d 秒"
+                         % (label, minimum, seconds))
+    return seconds
+
+
 def _font(size, weight="normal"):
     return ctk.CTkFont(family=FONT_FAMILY, size=size, weight=weight)
 
@@ -97,9 +324,12 @@ class App(ctk.CTk):
 
         self.title("战术小队 · 排队监控")
         self.configure(fg_color=COLOR_BG)
-        self.geometry("1180x790")
-        self.minsize(980, 840)
+        self.geometry("1180x820")
+        # 允许随时拖动改变长宽；最小尺寸在 _fit_window 里按内容算，避免被裁切
         self.resizable(True, True)
+        self._fixed_size = (1180, 820)
+        self._other_phys = 0
+        self._k = 1.0
         # 触发 CTk 计算本窗口的 DPI 缩放（打包后不主动问一次，窗口会按 1.0 缩放）
         try:
             ctk.ScalingTracker.get_window_scaling(self)
@@ -114,8 +344,12 @@ class App(ctk.CTk):
         self.running = False
         self.picking = False
         self.vars = {}
+        self.unit_var = ctk.StringVar(value="秒")
+        self.unit_hints = []
+        self._unit_flag = "sec"
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Configure>", self._on_resize)
 
         self._build_header()
         self._build_status()
@@ -181,39 +415,103 @@ class App(ctk.CTk):
     # 界面搭建
     # ============================================================
     def _fit_window(self):
-        """按 CTk 的窗口缩放算出像素尺寸，再按屏幕留出边距并居中。"""
-        # 打包后系统对窗口的缩放与 Tk 记录的比例不一致，exe 用更贴近实际像素的尺寸
-        if getattr(sys, "frozen", False):
-            want_w, want_h = 1500, 1040
-        else:
-            want_w, want_h = 1180, 820
-        try:
-            self.geometry("%dx%d" % (want_w, want_h))
-            self.update_idletasks()
-            scale = float(ctk.ScalingTracker.get_window_scaling(self) or 1.0)
-        except Exception:
-            scale = 1.0
-        if scale <= 0:
-            scale = 1.0
-
+        """算出最小可用尺寸并给个合适的初始大小；之后用户可自由拖动。"""
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
-        max_w = int((screen_w - 40) / scale)
-        max_h = int((screen_h - 100) / scale)
-        width = max(760, min(want_w, max_w))
-        height = max(560, min(want_h, max_h))
+        try:
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(
+                0x0030, 0, ctypes.byref(rect), 0)   # SPI_GETWORKAREA
+            work_w = rect.right - rect.left
+            work_h = rect.bottom - rect.top
+            if work_w <= 200 or work_h <= 200:
+                work_w, work_h = screen_w, screen_h
+        except Exception:
+            work_w, work_h = screen_w, screen_h
 
         try:
-            self.geometry("%dx%d" % (width, height))
+            k = float(ctk.ScalingTracker.get_window_scaling(self) or 1.0)
+        except Exception:
+            k = 1.0
+        if not (0.8 <= k <= 3.0):
+            k = 1.0
+        self._k = k
+
+        # 先把配置区压到最小，量出「其余内容」要占多少高
+        try:
+            self.cfg_holder.configure(height=88)
+            self.geometry("%dx%d" % (1100, 760))
             self.update_idletasks()
-            x = max(0, (screen_w - int(width * scale)) // 2)
-            y = max(0, (screen_h - int(height * scale)) // 2 - 12)
-            self.geometry("+%d+%d" % (x, y))
-            if getattr(sys, "frozen", False):
-                # exe 的 DPI 换算不一致，直接最大化，保证内容完整可见
-                self.after(300, lambda: self.state("zoomed"))
+            log_phys = self.log_card.winfo_height() if hasattr(self, "log_card") else 0
+            self._other_phys = max(0, self.winfo_reqheight()
+                                   - self.cfg_holder.winfo_height())
+            # 「除配置区和日志区之外」的固定高度
+            self._fixed_phys = max(0, self._other_phys - log_phys)
+        except Exception:
+            self._other_phys = 0
+
+        # 最小尺寸直接取「内容自身请求的尺寸」（此时配置区已压到最小）
+        try:
+            min_w_phys = max(880, min(self.winfo_reqwidth() + 12, 1200))
+            min_h_phys = max(520, min(self.winfo_reqheight() + 12, 820))
+        except Exception:
+            min_w_phys, min_h_phys = 1180 * k, 820 * k
+        min_u_w = int(min_w_phys / k)
+        min_u_h = int(min_h_phys / k)
+        try:
+            self.minsize(min_u_w, min_u_h)
+            self.maxsize(32767, 32767)
         except Exception:
             pass
+
+        # 初始大小：默认 1180x820，但不超出工作区
+        # 工作区可能把任务栏算进来，这里再保守留 60px
+        limit_w = max(min_w_phys, min(work_w - 16, screen_w - 16))
+        limit_h = max(min_h_phys, min(work_h - 60, screen_h - 120))
+        u_w = int(min(limit_w, max(700 * k, min_w_phys)) / k)
+        u_h = int(min(limit_h, max(820 * k, min_h_phys)) / k)
+        u_w = max(min_u_w, u_w)
+        u_h = max(min_u_h, u_h)
+
+        try:
+            self.geometry("%dx%d" % (u_w, u_h))
+            self.update_idletasks()
+            self._sync_holder()
+            self.update_idletasks()
+            self._fixed_size = (u_w, u_h)
+            real_w, real_h = self.winfo_width(), self.winfo_height()
+            x = max(0, (screen_w - real_w) // 2)
+            y = max(0, (work_h - real_h) // 2 + 4)
+            self.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+
+        try:
+            core.log("[界面] 初始窗口 %dx%d，最小 %dx%d，工作区 %dx%d"
+                     % (self.winfo_width(), self.winfo_height(),
+                        min_u_w, min_u_h, work_w, work_h))
+            self._append_log("[界面] 可随时拖动窗口改变大小（最小 %dx%d）"
+                             % (min_u_w, min_u_h))
+        except Exception:
+            pass
+
+    def _sync_holder(self):
+        """配置区现在是主导伸缩区，这里只需保证它不小于最小高度。"""
+        return
+
+    def _on_resize(self, event=None):
+        """拖动改变窗口大小时重新分配配置区高度。"""
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        if getattr(self, "_resizing", False):
+            return
+        try:
+            self._resizing = True
+            self._sync_holder()
+        finally:
+            self._resizing = False
+
     def _build_header(self):
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.pack(fill="x", padx=16, pady=(20, 8))
@@ -232,6 +530,49 @@ class App(ctk.CTk):
             font=_font(12), text_color=COLOR_MUTED,
         ).pack(side="left", padx=(14, 0), pady=(6, 0))
 
+    def _help_button(self, parent, key):
+        return ctk.CTkButton(
+            parent, text="?", width=26, height=26, corner_radius=13,
+            font=_font(12, "bold"), fg_color=COLOR_CARD_2,
+            hover_color="#2A3242", text_color=COLOR_MUTED,
+            border_width=1, border_color=COLOR_BORDER,
+            command=lambda: self._show_help(key),
+        )
+
+    def _show_help(self, key):
+        """独立可滚动说明窗口；不会改变主窗口尺寸。"""
+        title, body = HELP_TEXTS.get(key, ("使用说明", "暂无说明"))
+        try:
+            win = ctk.CTkToplevel(self)
+        except Exception:
+            messagebox.showinfo(title, body)
+            return
+        win.title("使用说明 · " + title)
+        win.geometry("680x640")
+        win.transient(self)
+        win.configure(fg_color=COLOR_BG)
+
+        ctk.CTkLabel(win, text=title, font=_font(16, "bold"),
+                     text_color=COLOR_TEXT).pack(anchor="w", padx=20, pady=(18, 8))
+
+        box = ctk.CTkTextbox(
+            win, fg_color=COLOR_CARD_2, corner_radius=10, border_width=1,
+            border_color=COLOR_BORDER, font=_font(12), text_color=COLOR_TEXT,
+            wrap="word",
+        )
+        box.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        box.insert("1.0", body)
+        box.configure(state="disabled")
+
+        ctk.CTkButton(
+            win, text="关闭", width=100, height=34, corner_radius=8,
+            font=_font(12, "bold"), fg_color=COLOR_CARD_2, hover_color="#2A3242",
+            text_color=COLOR_TEXT, border_width=1, border_color=COLOR_BORDER,
+            command=win.destroy,
+        ).pack(pady=(0, 16))
+        win.lift()
+        win.focus_force()
+
     def _show_easter_egg(self):
         messagebox.showinfo(
             "关于",
@@ -245,6 +586,7 @@ class App(ctk.CTk):
         card.grid_columnconfigure(0, weight=0)
         card.grid_columnconfigure(1, weight=1)
         card.grid_columnconfigure(2, weight=0)
+        card.grid_columnconfigure(3, weight=0)
 
         # 左：状态灯 + 文字
         left = ctk.CTkFrame(card, fg_color="transparent")
@@ -271,10 +613,34 @@ class App(ctk.CTk):
         middle.grid(row=0, column=1, padx=20, pady=14)
         ctk.CTkLabel(middle, text="当前排队人数", font=_font(12),
                      text_color=COLOR_MUTED).pack(anchor="center")
+        count_row = ctk.CTkFrame(middle, fg_color="transparent")
+        count_row.pack(anchor="center")
         self.count_label = ctk.CTkLabel(
-            middle, text="--", font=_font(34, "bold"), text_color=COLOR_TEXT,
+            count_row, text="--", font=_font(34, "bold"), text_color=COLOR_TEXT,
         )
-        self.count_label.pack(anchor="center")
+        self.count_label.pack(side="left")
+        self.manual_marker = ctk.CTkLabel(
+            count_row, text="", font=_font(11, "bold"), text_color=COLOR_AMBER,
+        )
+        self.manual_marker.pack(side="left", padx=(6, 0), pady=(12, 0))
+
+        # 确定按钮在上、输入框在下，整体居中（在人数正下方）
+        fix_row = ctk.CTkFrame(middle, fg_color="transparent")
+        fix_row.pack(anchor="center", pady=(4, 0))
+        # 注意：CTk 的 placeholder 在传了 textvariable 时不会激活，这里不用变量
+        self.manual_entry = ctk.CTkEntry(
+            fix_row, width=150, height=26,
+            corner_radius=8, fg_color=COLOR_CARD_2, border_color=COLOR_BORDER,
+            border_width=1, font=_font(11),
+            placeholder_text="手动输入排队人数",
+            placeholder_text_color="#6B7385",
+        )
+        self.manual_entry.pack(side="left")
+        ctk.CTkButton(
+            fix_row, text="确定", width=56, height=26, corner_radius=8,
+            font=_font(11, "bold"), fg_color=COLOR_ACCENT, hover_color="#2563EB",
+            text_color="#FFFFFF", command=self.apply_manual_count,
+        ).pack(side="left", padx=(6, 0))
 
         # 右：倒计时
         right = ctk.CTkFrame(card, fg_color="transparent")
@@ -286,52 +652,60 @@ class App(ctk.CTk):
         )
         self.countdown_label.pack(anchor="e")
 
+        self._help_button(card, "status").grid(row=0, column=3, padx=(0, 12),
+                                              pady=(14, 0), sticky="ne")
+
     def _build_controls(self):
         bar = ctk.CTkFrame(self, fg_color="transparent")
         bar.pack(fill="x", padx=16, pady=(0, 12))
 
         self.start_btn = ctk.CTkButton(
-            bar, text="▶  开始监控", width=170, height=46, corner_radius=12,
-            font=_font(15, "bold"), fg_color=COLOR_GREEN, hover_color="#16A34A",
+            bar, text="▶  开始监控", width=120, height=44, corner_radius=12,
+            font=_font(13, "bold"), fg_color=COLOR_GREEN, hover_color="#16A34A",
             text_color="#04140A", command=self.start_monitor,
         )
         self.start_btn.pack(side="left")
 
         self.stop_btn = ctk.CTkButton(
-            bar, text="⏸  停止监控", width=150, height=46, corner_radius=12,
-            font=_font(15, "bold"), fg_color=COLOR_CARD_2, hover_color="#2A3242",
+            bar, text="⏸  停止监控", width=100, height=44, corner_radius=12,
+            font=_font(13, "bold"), fg_color=COLOR_CARD_2, hover_color="#2A3242",
             text_color=COLOR_TEXT, border_width=1, border_color=COLOR_BORDER,
             command=self.stop_monitor, state="disabled",
         )
         self.stop_btn.pack(side="left", padx=(12, 0))
 
         self.pick_btn = ctk.CTkButton(
-            bar, text="🔲  框选排队区域", width=170, height=46, corner_radius=12,
-            font=_font(15, "bold"), fg_color=COLOR_ACCENT, hover_color="#2563EB",
+            bar, text="🔲  框选名次", width=120, height=44, corner_radius=12,
+            font=_font(13, "bold"), fg_color=COLOR_ACCENT, hover_color="#2563EB",
             text_color="#FFFFFF", command=lambda: self.pick_area("area"),
         )
         self.pick_btn.pack(side="left", padx=(12, 0))
 
         self.pick_btn2 = ctk.CTkButton(
-            bar, text="🔲  框选继续按钮", width=170, height=46, corner_radius=12,
-            font=_font(15, "bold"), fg_color=COLOR_CARD_2, hover_color="#2A3242",
+            bar, text="🔲  框选按钮", width=120, height=44, corner_radius=12,
+            font=_font(13, "bold"), fg_color=COLOR_CARD_2, hover_color="#2A3242",
             text_color=COLOR_TEXT, border_width=1, border_color=COLOR_BORDER,
             command=lambda: self.pick_area("continue"),
         )
         self.pick_btn2.pack(side="left", padx=(12, 0))
 
         self.save_btn = ctk.CTkButton(
-            bar, text="💾  保存配置", width=140, height=46, corner_radius=12,
-            font=_font(15, "bold"), fg_color=COLOR_AMBER, hover_color="#D97706",
+            bar, text="💾  保存配置", width=100, height=44, corner_radius=12,
+            font=_font(13, "bold"), fg_color=COLOR_AMBER, hover_color="#D97706",
             text_color="#1A1200", command=self.save_config,
         )
+        self._help_button(bar, "controls").pack(side="right", padx=(0, 10))
         self.save_btn.pack(side="right")
 
-    def _section(self, parent, title):
+    def _section(self, parent, title, help_key=None):
         card = ctk.CTkFrame(parent, fg_color=COLOR_CARD, corner_radius=16,
                             border_width=1, border_color=COLOR_BORDER)
-        ctk.CTkLabel(card, text=title, font=_font(13, "bold"),
-                     text_color=COLOR_TEXT).pack(anchor="w", padx=14, pady=(14, 6))
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.pack(fill="x", padx=14, pady=(14, 6))
+        ctk.CTkLabel(head, text=title, font=_font(13, "bold"),
+                     text_color=COLOR_TEXT).pack(side="left")
+        if help_key:
+            self._help_button(head, help_key).pack(side="right")
         return card
 
     def _field(self, parent, label, key, width=180, placeholder=""):
@@ -350,12 +724,13 @@ class App(ctk.CTk):
 
     def _build_config(self):
         wrap = ctk.CTkFrame(self, fg_color="transparent")
-        wrap.pack(fill="x", padx=16, pady=(0, 12))
+        wrap.pack(fill="both", expand=True, padx=16, pady=(0, 12))
 
-        # 配置项变多了，用可滚动区域装，窗口小的时候也能看全
+        # 配置项变多了，用可滚动区域装；它负责吸收窗口多余高度
         holder = ctk.CTkFrame(wrap, fg_color="transparent", height=350)
-        holder.pack(fill="x")
+        holder.pack(fill="both", expand=True)
         holder.pack_propagate(False)
+        self.cfg_holder = holder
 
         self.cfg_scroll = ctk.CTkScrollableFrame(
             holder, height=350, fg_color="transparent",
@@ -370,7 +745,7 @@ class App(ctk.CTk):
         wrap.grid_columnconfigure(1, weight=1, uniform="cfg")
 
         # ---- 左：推送设置 ----
-        push = self._section(wrap, "📱 推送设置")
+        push = self._section(wrap, "📱 推送设置", help_key="push")
         push.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
         row = ctk.CTkFrame(push, fg_color="transparent")
@@ -406,7 +781,8 @@ class App(ctk.CTk):
         ).pack(anchor="w", padx=14, pady=(2, 12))
 
         # ---- 右：推送文案（上） + 识别区域 + 间隔 ----
-        area_card = self._section(wrap, "✍️ 推送文案 与 🎯 识别区域")
+        area_card = self._section(wrap, "✍️ 推送文案 与 🎯 识别区域",
+                                  help_key="area")
         area_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
         self._field(area_card, "推送标题", "notify_title")
@@ -450,27 +826,96 @@ class App(ctk.CTk):
             fill="x", padx=14, pady=8)
 
         intervals = ctk.CTkFrame(area_card, fg_color="transparent")
-        intervals.pack(fill="x", padx=14, pady=(0, 12))
+        intervals.pack(fill="x", padx=14, pady=(2, 4))
 
         def small(label, key, hint):
             box = ctk.CTkFrame(intervals, fg_color="transparent")
-            box.pack(side="left", padx=(0, 10))
+            box.pack(side="left", padx=(0, 8))
             ctk.CTkLabel(box, text=label, font=_font(11),
                          text_color=COLOR_MUTED).pack(anchor="w")
             var = ctk.StringVar()
-            ctk.CTkEntry(box, textvariable=var, width=62, height=30,
+            ctk.CTkEntry(box, textvariable=var, width=58, height=30,
                          corner_radius=8, fg_color=COLOR_CARD_2,
                          border_color=COLOR_BORDER, border_width=1,
                          font=_font(12)).pack()
-            ctk.CTkLabel(box, text=hint, font=_font(10),
-                         text_color="#5C6478").pack(anchor="w")
+            hint_label = ctk.CTkLabel(box, text=hint, font=_font(10),
+                                      text_color="#5C6478")
+            hint_label.pack(anchor="w")
+            self.unit_hints.append(hint_label)
             self.vars[key] = var
 
-        small("人多 >15", "interval_many", "秒")
-        small("中 11-15", "interval_mid", "秒")
-        small("少 5-10", "interval_few", "秒")
-        small("临界 1-4", "interval_critical", "秒")
-        small("失败重试", "interval_retry", "秒")
+        small("> 15 人", "interval_many", "秒")
+        small("11~15 人", "interval_mid", "秒")
+        small("5~10 人", "interval_few", "秒")
+        small("1~4 人", "interval_critical", "秒")
+        small("识别失败", "interval_retry", "秒")
+        small("读到 0/0", "queue_dead_recheck", "秒")
+
+        # 单位切换放在人数档位输入框的下方
+        unit_row = ctk.CTkFrame(area_card, fg_color="transparent")
+        unit_row.pack(fill="x", padx=14, pady=(6, 12))
+        ctk.CTkLabel(unit_row, text="间隔单位", width=96, anchor="w",
+                     font=_font(12), text_color=COLOR_MUTED).pack(side="left")
+        ctk.CTkSegmentedButton(
+            unit_row, values=["秒", "分钟"], variable=self.unit_var,
+            command=self._on_unit_change, height=28, corner_radius=8,
+            font=_font(11), selected_color=COLOR_ACCENT,
+            selected_hover_color="#2563EB", unselected_color=COLOR_CARD_2,
+            unselected_hover_color="#2A3242", text_color=COLOR_TEXT,
+        ).pack(side="left")
+        ctk.CTkButton(
+            unit_row, text="确定", width=56, height=28, corner_radius=8,
+            font=_font(12, "bold"), fg_color=COLOR_ACCENT, hover_color="#2563EB",
+            text_color="#FFFFFF", command=self.apply_intervals,
+        ).pack(side="left", padx=(10, 0))
+        ctk.CTkLabel(
+            unit_row, text="确认后立即重新检查，倒计时按新间隔重算",
+            font=_font(10), text_color="#5C6478",
+        ).pack(side="left", padx=(10, 0))
+
+    INTERVAL_KEYS = ("interval_many", "interval_mid", "interval_few",
+                     "interval_critical", "interval_retry",
+                     "queue_dead_recheck")
+
+    def _unit_is_minute(self):
+        try:
+            return self.unit_var.get() == "分钟"
+        except Exception:
+            return False
+
+    def _sec_to_display(self, seconds):
+        """秒 -> 当前单位下的显示文本。"""
+        return sec_to_unit_text(seconds, "min" if self._unit_is_minute() else "sec")
+
+    def _display_to_sec(self, text, key):
+        """当前单位下的输入 -> 秒；非法输入抛 ValueError。"""
+        return unit_text_to_sec(text, "min" if self._unit_is_minute() else "sec",
+                                key=key, label=self._FIELD_LABELS.get(key, key))
+
+    def _on_unit_change(self, _value=None):
+        """切换单位时把已填数值就地换算显示（config.json 里的秒数不变）。"""
+        new_unit = "min" if self._unit_is_minute() else "sec"
+        prev = getattr(self, "_unit_flag", "sec")
+        for key in self.INTERVAL_KEYS:
+            if key not in self.vars:
+                continue
+            raw = str(self.vars[key].get()).strip()
+            if not raw:
+                continue
+            try:
+                number = float(raw)
+            except ValueError:
+                continue
+            seconds = int(round(number * 60)) if prev == "min" else int(round(number))
+            if seconds < 1:
+                seconds = 1
+            self.vars[key].set(self._sec_to_display(seconds))
+        for hint in self.unit_hints:
+            try:
+                hint.configure(text="分钟" if new_unit == "min" else "秒")
+            except Exception:
+                pass
+        self._unit_flag = new_unit
 
     def _xy_row(self, parent, label, prefix):
         row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -488,30 +933,32 @@ class App(ctk.CTk):
     def _build_log(self):
         card = ctk.CTkFrame(self, fg_color=COLOR_CARD, corner_radius=16,
                             border_width=1, border_color=COLOR_BORDER)
-        card.pack(fill="both", expand=True, padx=16, pady=(0, 20))
+        card.pack(fill="x", padx=16, pady=(0, 12))
+        card.pack_propagate(False)
+        card.configure(height=132)      # 适当加高，日志看得见；再多自己滚动
+        self.log_card = card
 
         head = ctk.CTkFrame(card, fg_color="transparent")
         head.pack(fill="x", padx=14, pady=(12, 4))
         ctk.CTkLabel(head, text="运行日志", font=_font(13, "bold"),
                      text_color=COLOR_TEXT).pack(side="left")
+        ctk.CTkLabel(
+            head, text="* 本程序界面及逻辑由 DeepSeek Harness 辅助开发",
+            font=_font(9), text_color="#4E5668",
+        ).pack(side="left", padx=(10, 0), pady=(3, 0))
         ctk.CTkButton(head, text="清空", width=64, height=26, corner_radius=8,
                       font=_font(11), fg_color=COLOR_CARD_2,
                       hover_color="#2A3242", text_color=COLOR_MUTED,
                       command=self._clear_log).pack(side="right")
+        self._help_button(head, "log").pack(side="right", padx=(0, 8))
 
         self.log_box = ctk.CTkTextbox(
-            card, height=120, fg_color="#0D1017", corner_radius=10, border_width=0,
+            card, height=64, fg_color="#0D1017", corner_radius=10, border_width=0,
             font=ctk.CTkFont(family="Consolas", size=12),
             text_color="#C9D3E3", wrap="word",
         )
         self.log_box.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.log_box.configure(state="disabled")
-
-        # 底部小字：AI 辅助开发声明（低调，不抢彩蛋风头）
-        ctk.CTkLabel(
-            self, text="* 本程序界面及逻辑由 DeepSeek Harness 辅助开发",
-            font=_font(10), text_color="#4E5668",
-        ).pack(fill="x", padx=28, pady=(0, 8))
 
     # ============================================================
     # 配置读写
@@ -539,9 +986,10 @@ class App(ctk.CTk):
             for name, value in zip(("x1", "y1", "x2", "y2"), values):
                 self.vars["%s_%s" % (prefix, name)].set(str(int(value)))
 
-        for key in ("interval_many", "interval_mid", "interval_few",
-                    "interval_critical", "interval_retry"):
-            self.vars[key].set(str(cfg.get(key, "")))
+        for key in self.INTERVAL_KEYS:
+            if key not in self.vars:
+                continue
+            self.vars[key].set(self._sec_to_display(cfg.get(key, "") or 0))
 
         self._refresh_state_ui("stopped")
         if created:
@@ -554,7 +1002,8 @@ class App(ctk.CTk):
         "continue_x2": "继续按钮 x2", "continue_y2": "继续按钮 y2",
         "interval_many": "人多间隔", "interval_mid": "中等人间隔",
         "interval_few": "人少间隔", "interval_critical": "临界间隔",
-        "interval_retry": "失败重试",
+        "interval_retry": "识别失败间隔",
+        "queue_dead_recheck": "读到 0/0 的复查间隔",
     }
 
     def _form_to_config(self, require_area=True):
@@ -587,18 +1036,14 @@ class App(ctk.CTk):
             cfg[cfg_key] = [
                 as_int("%s_%s" % (prefix, n), 0) for n in ("x1", "y1", "x2", "y2")
             ]
-        for key in ("interval_many", "interval_mid", "interval_few",
-                    "interval_critical", "interval_retry"):
-            cfg[key] = as_int(key, 0)
+        # 间隔统一以「秒」存进 config.json；界面上可能按分钟填写
+        for key in self.INTERVAL_KEYS:
+            if key in self.vars:
+                cfg[key] = self._display_to_sec(self.vars[key].get(), key)
 
         if require_area and (cfg["area"][2] <= cfg["area"][0]
                              or cfg["area"][3] <= cfg["area"][1]):
             raise ValueError("排队区域的 x2/y2 必须大于 x1/y1（请先框选）")
-        for key, label in (("interval_many", "人多间隔"), ("interval_mid", "中等人间隔"),
-                           ("interval_few", "人少间隔"), ("interval_critical", "临界间隔"),
-                           ("interval_retry", "失败重试")):
-            if cfg[key] <= 0:
-                raise ValueError("%s 必须是大于 0 的整数（单位：秒）" % label)
         return cfg
 
     def save_config(self, silent=False):
@@ -716,6 +1161,13 @@ class App(ctk.CTk):
             self._append_log(payload)
         elif kind == "status":
             count = payload.get("count")
+            try:
+                if payload.get("manual"):
+                    self.manual_marker.configure(text="手动", text_color=COLOR_AMBER)
+                else:
+                    self.manual_marker.configure(text="")
+            except Exception:
+                pass
             if payload.get("dead"):
                 # 0/0：队列疑似卡死，用告警色显示
                 self.count_label.configure(text="0/0", text_color=COLOR_AMBER)
@@ -740,11 +1192,72 @@ class App(ctk.CTk):
                 self._refresh_state_ui("stopped")
                 self.countdown_label.configure(text="--:--", text_color=COLOR_MUTED)
                 self.count_label.configure(text="--", text_color=COLOR_MUTED)
+                try:
+                    self.manual_marker.configure(text="")
+                except Exception:
+                    pass
                 self.start_btn.configure(state="normal")
                 self.stop_btn.configure(state="disabled")
                 reason = payload.get("reason") or ""
                 if reason:
                     self._append_log("[界面] 已停止：%s" % reason)
+
+    def apply_intervals(self):
+        """间隔区「确定」：保存新间隔，并让运行中的监控立即重新检查、重启倒计时。"""
+        try:
+            cfg = self._form_to_config(require_area=False)
+        except ValueError as exc:
+            messagebox.showerror("配置有误", str(exc))
+            return
+        try:
+            core.save_config(cfg)
+            core.apply_config(cfg)
+        except Exception as exc:
+            messagebox.showerror("保存失败", "%r" % (exc,))
+            return
+        unit = "分钟" if self._unit_is_minute() else "秒"
+        self._append_log("[界面] 间隔已应用：" + " / ".join(
+            "%s=%s%s" % (self._FIELD_LABELS.get(k, k),
+                         self.vars[k].get().strip(), unit)
+            for k in self.INTERVAL_KEYS if k in self.vars))
+        if self.running and self.monitor is not None:
+            try:
+                self.monitor.update_config(cfg)
+                self._append_log("[界面] 已按新间隔立即重新检查，倒计时重启")
+                self.state_hint.configure(text="已应用新间隔，正在重新检查…",
+                                          text_color=COLOR_GREEN)
+            except Exception as exc:
+                self._append_log("[界面] 热更新失败：%r" % (exc,))
+        else:
+            self._toast("间隔已应用")
+
+    def apply_manual_count(self):
+        """把输入框里的人数当作一次读数塞给监控线程（下一轮 OCR 会覆盖）。"""
+        if not self.running or self.monitor is None:
+            messagebox.showinfo("还没开始监控",
+                                "请先点「开始监控」，再手动修正人数。")
+            return
+        raw = str(self.manual_entry.get()).strip()
+        status, value = core.parse_position_text(raw)
+        if status == core.STATUS_NONE:
+            messagebox.showerror(
+                "输入有误",
+                "请输入 0 或正整数（例如 4）。\n"
+                "输入 0 会按「排队已断开」处理。")
+            return
+        try:
+            self.monitor.inject(value)
+        except Exception as exc:
+            messagebox.showerror("修正失败", "%r" % (exc,))
+            return
+        self.manual_entry.delete(0, "end")
+        try:
+            self.manual_entry._activate_placeholder()   # 清空后恢复灰色提示
+        except Exception:
+            pass
+        self.manual_marker.configure(text="手动", text_color=COLOR_AMBER)
+        self._append_log("[界面] 已手动修正当前人数为 %d，本轮按修正值处理"
+                         % value)
 
     def _refresh_state_ui(self, state):
         if state == "running":
@@ -915,13 +1428,20 @@ class App(ctk.CTk):
 
 
 def main():
-    # 打包成 exe 后 CTk 的窗口缩放有时读成 1.0，与控件缩放不一致会导致内容被裁，
-    # 这里按系统 DPI 统一设置一次。
+    # 先声明 DPI 感知，后面 GetDpiForSystem 才能读到真实比例（否则会当成 96）
+    core.enable_dpi_awareness()
+
+    # 打包成 exe 后 CTk 的窗口缩放有时读成 1.0，与控件缩放不一致会导致内容被裁。
+    # 这里按系统 DPI 把两者设成同一个值，窗口与控件同一口径。
     if getattr(sys, "frozen", False):
         try:
-            # 统一为 1.0：窗口与控件同一口径，保证内容不被裁切
-            ctk.set_widget_scaling(1.0)
-            ctk.set_window_scaling(1.0)
+            import ctypes as _ct
+            _dpi = _ct.windll.user32.GetDpiForSystem()
+            _scale = (_dpi / 96.0) if _dpi else 1.0
+            if not (1.0 <= _scale <= 3.0):
+                _scale = 1.0
+            ctk.set_widget_scaling(_scale)
+            ctk.set_window_scaling(_scale)
         except Exception:
             pass
 

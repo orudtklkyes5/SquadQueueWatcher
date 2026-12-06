@@ -47,7 +47,7 @@ from urllib.parse import quote
 # 下面这份 DEFAULT_CONFIG 只是"config.json 不存在时自动生成的模板"。
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 
 @dataclass
@@ -65,8 +65,8 @@ class Config(object):
     continue_btn_area: tuple = (0, 0, 0, 0)
     relative_area: bool = False
     interval_many: int = 900
-    interval_mid: int = 300
-    interval_few: int = 120
+    interval_mid: int = 60
+    interval_few: int = 60
     interval_critical: int = 60
     interval_retry: int = 60
     http_timeout: int = 10
@@ -134,8 +134,8 @@ class Config(object):
                                          base.continue_btn_area),
             relative_area=_as_bool(data.get("relative_area"), False),
             interval_many=_as_int(data.get("interval_many"), 900, 1),
-            interval_mid=_as_int(data.get("interval_mid"), 300, 1),
-            interval_few=_as_int(data.get("interval_few"), 120, 1),
+            interval_mid=_as_int(data.get("interval_mid"), 60, 1),
+            interval_few=_as_int(data.get("interval_few"), 60, 1),
             interval_critical=_as_int(data.get("interval_critical"), 60, 1),
             interval_retry=_as_int(data.get("interval_retry"), 60, 1),
             http_timeout=_as_int(data.get("http_timeout"), 10, 1),
@@ -1311,9 +1311,33 @@ class Monitor(object):
         self.stop_event = stop_event or threading.Event()
         self.config = snapshot_config(config)
         self.state = {"baseline_kp": None, "baseline_des": None, "none_streak": 0}
+        # 界面「应用修正」用：把人工读数当作一次轮询结果塞进来
+        self._inject_lock = threading.Lock()
+        self._pending_value = None
+        self._wake = threading.Event()
 
     def stop(self):
         self.stop_event.set()
+
+    def inject(self, value):
+        """手动修正当前人数：作为下一轮读数立即生效（不产生额外副作用）。"""
+        with self._inject_lock:
+            self._pending_value = int(value)
+        self._wake.set()
+
+    def update_config(self, cfg):
+        """运行中热更新配置：下一轮立即用新配置重新检查，倒计时随之重启。"""
+        with self._inject_lock:
+            self.config = snapshot_config(cfg)
+        self._wake.set()
+
+    def _take_injection(self):
+        with self._inject_lock:
+            value = self._pending_value
+            self._pending_value = None
+        if value is not None:
+            self._wake.clear()
+        return value
 
     def _event(self, kind, payload):
         if self.emit is None:
@@ -1329,6 +1353,9 @@ class Monitor(object):
         while True:
             if self.stop_event.is_set():
                 return False
+            if self._wake.is_set():
+                # 有手动修正插入，立即进入下一轮
+                return True
             remaining = deadline - time.time()
             if remaining <= 0:
                 return True
@@ -1414,8 +1441,19 @@ class Monitor(object):
                 log("右下角按钮区域没配置好：%r，跳过该检测。" % (continue_base,))
 
         while not self.stop_event.is_set():
+            cfg = self.config          # 支持运行中热更新
             area = self._resolve_area(self.area)
-            if simulating:
+            manual = False
+            manual_value = self._take_injection()
+            if manual_value is not None:
+                manual = True
+                if manual_value == 0:
+                    status, count = STATUS_QUEUE_DEAD, 0
+                else:
+                    status, count = STATUS_OK, int(manual_value)
+                log("【手动修正】本轮按 %s 处理"
+                    % ("0/0" if manual_value == 0 else "%d 人" % manual_value))
+            if not manual and simulating:
                 if not simulate_list:
                     log("【模拟】序列已走完，停止。")
                     return "模拟序列结束"
@@ -1427,8 +1465,18 @@ class Monitor(object):
                 else:
                     status, count = STATUS_OK, int(token)
                 log("【模拟】读到：%s" % ("None" if count is None else count))
-            else:
+            elif not manual:
                 status, count = read_position(area)
+
+            # --- 优先进服判断：右下角"继续/部署"按钮（含 0/0 轮，每轮都查）---
+            if continue_area_ok and not simulating:
+                btn_area = self._resolve_area(continue_base)
+                if inspect_continue_button(btn_area, cfg=cfg):
+                    notify("战术小队 · 已进入服务器",
+                           "检测到右下角继续按钮，快去部署！",
+                           no_notify, cfg=cfg)
+                    log("判定已进入服务器（右下角按钮），脚本自动停止。")
+                    return "已进入服务器（右下角按钮）"
 
             # === 0/0 队列卡死：优先于一切数值比较单独处理 ===
             if status == STATUS_QUEUE_DEAD:
@@ -1439,6 +1487,7 @@ class Monitor(object):
                 self._event("status", {
                     "count": 0,
                     "dead": True,
+                    "manual": manual,
                     "interval": interval,
                     "next_at": time.time() + interval,
                     "next_label": fmt_interval(interval),
@@ -1450,7 +1499,7 @@ class Monitor(object):
                            "请切回游戏确认后手动重新排队",
                            no_notify, cfg=cfg)
                     log("连续 %d 次识别到 0，已发送「排队已断开」警报。" % dead_streak)
-                # 卡死状态下不进服判断、不更新排队基准，避免误报成已进服
+                # 卡死状态下不做 SIFT、不更新排队基准、不累加 none_streak
                 if simulating:
                     log("【模拟】跳过等待 %d 秒" % interval)
                 else:
@@ -1479,6 +1528,7 @@ class Monitor(object):
 
             self._event("status", {
                 "count": count,
+                "manual": manual,
                 "interval": interval,
                 "next_at": time.time() + interval,
                 "next_label": fmt_interval(interval),
@@ -1491,19 +1541,9 @@ class Monitor(object):
                 if count >= 5:
                     alerted_5 = False
 
-            # --- 优先进服判断：右下角"继续/部署"按钮 ---
-            if continue_area_ok and not simulating:
-                btn_area = self._resolve_area(continue_base)
-                if inspect_continue_button(btn_area, cfg=cfg):
-                    notify("战术小队 · 已进入服务器",
-                           "检测到右下角继续按钮，快去部署！",
-                           no_notify, cfg=cfg)
-                    log("判定已进入服务器（右下角按钮），脚本自动停止。")
-                    return "已进入服务器（右下角按钮）"
-
             # --- 进服检测 ---
-            if detector is not None and (count is None
-                                         or not cfg.ingame_check_on_none_only):
+            if (detector is not None and not manual
+                    and (count is None or not cfg.ingame_check_on_none_only)):
                 try:
                     ingame, detail = inspect_screen(detector, area, count, self.state)
                 except Exception as exc:
