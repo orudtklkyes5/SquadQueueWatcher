@@ -228,7 +228,7 @@ class App(ctk.CTk):
                               lambda _event: self._show_easter_egg())
 
         ctk.CTkLabel(
-            header, text="本地 OCR · 不读内存 · 不注入游戏",
+            header, text="本地 OCR · 不读内存 · 不注入游戏 · v%s" % core.VERSION,
             font=_font(12), text_color=COLOR_MUTED,
         ).pack(side="left", padx=(14, 0), pady=(6, 0))
 
@@ -429,6 +429,23 @@ class App(ctk.CTk):
         self._xy_row(area_card, "排队区域", "area")
         self._xy_row(area_card, "继续按钮", "continue")
 
+        relative_row = ctk.CTkFrame(area_card, fg_color="transparent")
+        relative_row.pack(fill="x", padx=14, pady=(2, 4))
+        self.relative_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            relative_row, text="坐标相对游戏窗口（窗口移动后自动跟随）",
+            variable=self.relative_var, font=_font(11), checkbox_width=18,
+            checkbox_height=18, corner_radius=4, border_width=2,
+            fg_color=COLOR_ACCENT, hover_color="#2563EB",
+            text_color=COLOR_MUTED,
+        ).pack(side="left")
+        ctk.CTkButton(
+            relative_row, text="按当前窗口换算", width=110, height=26,
+            corner_radius=8, font=_font(11), fg_color=COLOR_CARD_2,
+            hover_color="#2A3242", text_color=COLOR_TEXT, border_width=1,
+            border_color=COLOR_BORDER, command=self.convert_to_relative,
+        ).pack(side="left", padx=(10, 0))
+
         ctk.CTkFrame(area_card, fg_color=COLOR_BORDER, height=1).pack(
             fill="x", padx=14, pady=8)
 
@@ -513,6 +530,7 @@ class App(ctk.CTk):
                     "custom_webhook_url"):
             self.vars[key].set(str(cfg.get(key, "")))
         self.vars["notify_title"].set(str(cfg.get("notify_title", "")))
+        self.relative_var.set(bool(cfg.get("relative_area")))
         self.content_box.delete("1.0", "end")
         self.content_box.insert("1.0", str(cfg.get("notify_content", "")))
 
@@ -563,6 +581,7 @@ class App(ctk.CTk):
             "custom_webhook_url": self.vars["custom_webhook_url"].get().strip(),
             "notify_title": self.vars["notify_title"].get().strip(),
             "notify_content": self.content_box.get("1.0", "end").strip(),
+            "relative_area": bool(self.relative_var.get()),
         })
         for prefix, cfg_key in (("area", "area"), ("continue", "continue_btn_area")):
             cfg[cfg_key] = [
@@ -660,7 +679,7 @@ class App(ctk.CTk):
         core.apply_config(cfg)
 
         area = tuple(cfg["area"])
-        self.monitor = core.Monitor(area, emit=self._emit_from_thread)
+        self.monitor = core.Monitor(area, emit=self._emit_from_thread, config=cfg)
         self.worker = threading.Thread(target=self.monitor.run, daemon=True,
                                        name="squad-monitor")
         self.worker.start()
@@ -697,10 +716,14 @@ class App(ctk.CTk):
             self._append_log(payload)
         elif kind == "status":
             count = payload.get("count")
-            self.count_label.configure(
-                text="--" if count is None else str(count),
-                text_color=COLOR_TEXT if count is not None else COLOR_MUTED,
-            )
+            if payload.get("dead"):
+                # 0/0：队列疑似卡死，用告警色显示
+                self.count_label.configure(text="0/0", text_color=COLOR_AMBER)
+            else:
+                self.count_label.configure(
+                    text="--" if count is None else str(count),
+                    text_color=COLOR_TEXT if count is not None else COLOR_MUTED,
+                )
             self.next_at = payload.get("next_at")
             self.countdown_label.configure(text_color=COLOR_TEXT)
         elif kind == "picked":
@@ -819,11 +842,43 @@ class App(ctk.CTk):
             return
 
         prefix = "area" if which == "area" else "continue"
-        for name, value in zip(("x1", "y1", "x2", "y2"), coords):
+        values = list(coords)
+        if self.relative_var.get():
+            hwnd = core.find_game_window()
+            if hwnd:
+                ox, oy = core.game_client_origin(hwnd)
+                values = [values[0] - ox, values[1] - oy,
+                          values[2] - ox, values[3] - oy]
+                self._append_log("[界面] 已按游戏窗口原点 (%d,%d) 换算为相对坐标"
+                                 % (ox, oy))
+        for name, value in zip(("x1", "y1", "x2", "y2"), values):
             self.vars["%s_%s" % (prefix, name)].set(str(value))
         label = "排队区域" if which == "area" else "继续按钮"
         self._append_log("[界面] %s坐标已填入：%r（记得点保存）" % (label, coords))
         self.state_hint.configure(text="%s坐标已填入，记得点「保存配置」" % label,
+                                  text_color=COLOR_GREEN)
+
+    def convert_to_relative(self):
+        """把当前的绝对坐标换算成"相对游戏窗口客户区"的偏移。"""
+        hwnd = core.find_game_window()
+        if not hwnd:
+            messagebox.showerror(
+                "没找到游戏窗口",
+                "请先启动《战术小队》并让游戏窗口保持可见，再点一次。")
+            return
+        ox, oy = core.game_client_origin(hwnd)
+        for prefix in ("area", "continue"):
+            for name, offset in zip(("x1", "y1", "x2", "y2"), (ox, oy, ox, oy)):
+                var = self.vars["%s_%s" % (prefix, name)]
+                try:
+                    value = int(str(var.get()).strip())
+                except ValueError:
+                    continue
+                var.set(str(value - offset))
+        self.relative_var.select()
+        self._append_log("[配置] 已换算为相对游戏窗口的坐标（窗口原点 %d,%d），记得点保存"
+                         % (ox, oy))
+        self.state_hint.configure(text="已换算为相对坐标，记得点「保存配置」",
                                   text_color=COLOR_GREEN)
 
     # ============================================================

@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 # Copyright (c) 2026 SquadQueueWatcher Contributors
 # SPDX-License-Identifier: MIT
 """
@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 import unicodedata
+from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import quote
 
@@ -46,35 +47,117 @@ from urllib.parse import quote
 # 下面这份 DEFAULT_CONFIG 只是"config.json 不存在时自动生成的模板"。
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+VERSION = "1.0.1"
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 
-DEFAULT_CONFIG = {
-    "notify_method": "meow",          # meow / bark / serverchan / custom
-    "meow_nickname": "你的昵称",       # 鸿蒙 MeoW 昵称
-    "bark_url": "https://api.day.app/YOUR_BARK_KEY/",   # 苹果 Bark 专属地址
-    "serverchan_key": "你的SendKey",   # Server酱 SendKey
-    "custom_webhook_url": "",          # 自定义 Webhook（飞书 / 钉钉 / 自建服务）
-    "notify_title": "战术小队 · 排队提醒",           # 推送标题模板
-    "notify_content": "当前排队位置：{count}，请及时确认！",  # 推送内容模板，{count} 会替换成人数
-    "area": [0, 0, 0, 0],              # 排队名次区域
-    "continue_btn_area": [0, 0, 0, 0],  # 右下角「继续」按钮区域
-    "interval_many": 900,              # 人数 > 15
-    "interval_mid": 900,               # 11 ~ 15
-    "interval_few": 120,               # 5 ~ 10
-    "interval_critical": 60,           # 1 ~ 4
-    "interval_retry": 60,              # 识别失败
-    "http_timeout": 10,
-    "log_file": "squad_queue.log",
-    "save_fail_image": False,
-    "ingame_min_inliers": 150,
-    "ingame_check_on_none_only": False,
-    "queue_baseline_min_inliers": 300,
-    "queue_none_streak": 2,
-    "continue_btn_keywords": ["继续", "繼續", "部署", "开战", "開始"],
-    "continue_btn_scale": 3,
-}
+@dataclass
+class Config(object):
+    """运行配置（唯一真源）。load / save / apply / Monitor 都围绕它工作。"""
 
-# ---- 运行期变量：apply_config() 负责从 config.json 填进来 ----
+    notify_method: str = "meow"
+    meow_nickname: str = "你的昵称"
+    bark_url: str = "https://api.day.app/YOUR_BARK_KEY/"
+    serverchan_key: str = "你的SendKey"
+    custom_webhook_url: str = ""
+    notify_title: str = "战术小队 · 排队提醒"
+    notify_content: str = "当前排队位置：{count}，请及时确认！"
+    area: tuple = (0, 0, 0, 0)
+    continue_btn_area: tuple = (0, 0, 0, 0)
+    relative_area: bool = False
+    interval_many: int = 900
+    interval_mid: int = 300
+    interval_few: int = 120
+    interval_critical: int = 60
+    interval_retry: int = 60
+    http_timeout: int = 10
+    log_file: str = "squad_queue.log"
+    save_fail_image: bool = False
+    ingame_min_inliers: int = 150
+    ingame_check_on_none_only: bool = True
+    queue_baseline_min_inliers: int = 300
+    queue_none_streak: int = 2
+    continue_btn_keywords: tuple = ("继续", "繼續", "部署", "开战", "開始")
+    continue_btn_scale: int = 3
+    queue_dead_confirm: int = 2      # 连续几次识别到 0 才报警
+    queue_dead_recheck: int = 60     # 疑似 0/0 时的短复查间隔（秒）
+
+    def to_dict(self):
+        return {
+            "notify_method": self.notify_method,
+            "meow_nickname": self.meow_nickname,
+            "bark_url": self.bark_url,
+            "serverchan_key": self.serverchan_key,
+            "custom_webhook_url": self.custom_webhook_url,
+            "notify_title": self.notify_title,
+            "notify_content": self.notify_content,
+            "area": list(self.area),
+            "continue_btn_area": list(self.continue_btn_area),
+            "relative_area": bool(self.relative_area),
+            "interval_many": self.interval_many,
+            "interval_mid": self.interval_mid,
+            "interval_few": self.interval_few,
+            "interval_critical": self.interval_critical,
+            "interval_retry": self.interval_retry,
+            "http_timeout": self.http_timeout,
+            "log_file": self.log_file,
+            "save_fail_image": self.save_fail_image,
+            "ingame_min_inliers": self.ingame_min_inliers,
+            "ingame_check_on_none_only": self.ingame_check_on_none_only,
+            "queue_baseline_min_inliers": self.queue_baseline_min_inliers,
+            "queue_none_streak": self.queue_none_streak,
+            "continue_btn_keywords": list(self.continue_btn_keywords),
+            "continue_btn_scale": self.continue_btn_scale,
+            "queue_dead_confirm": self.queue_dead_confirm,
+            "queue_dead_recheck": self.queue_dead_recheck,
+        }
+
+    @classmethod
+    def from_dict(cls, data):
+        data = data or {}
+        base = cls()
+        method = str(data.get("notify_method") or base.notify_method).strip().lower()
+        return cls(
+            notify_method=(method if method in ("meow", "bark", "serverchan", "custom")
+                           else "meow"),
+            meow_nickname=(str(data.get("meow_nickname") or "").strip()
+                           or PLACEHOLDER_NICKNAME),
+            bark_url=(str(data.get("bark_url") or "").strip() or base.bark_url),
+            serverchan_key=(str(data.get("serverchan_key") or "").strip()
+                            or PLACEHOLDER_SERVERCHAN),
+            custom_webhook_url=str(data.get("custom_webhook_url") or "").strip(),
+            notify_title=(str(data.get("notify_title") or "").strip()
+                          or base.notify_title),
+            notify_content=(str(data.get("notify_content") or "").strip()
+                            or base.notify_content),
+            area=_as_tuple4(data.get("area"), base.area),
+            continue_btn_area=_as_tuple4(data.get("continue_btn_area"),
+                                         base.continue_btn_area),
+            relative_area=_as_bool(data.get("relative_area"), False),
+            interval_many=_as_int(data.get("interval_many"), 900, 1),
+            interval_mid=_as_int(data.get("interval_mid"), 300, 1),
+            interval_few=_as_int(data.get("interval_few"), 120, 1),
+            interval_critical=_as_int(data.get("interval_critical"), 60, 1),
+            interval_retry=_as_int(data.get("interval_retry"), 60, 1),
+            http_timeout=_as_int(data.get("http_timeout"), 10, 1),
+            log_file=str(data.get("log_file") or "squad_queue.log"),
+            save_fail_image=_as_bool(data.get("save_fail_image"), False),
+            ingame_min_inliers=_as_int(data.get("ingame_min_inliers"), 150, 1),
+            ingame_check_on_none_only=_as_bool(
+                data.get("ingame_check_on_none_only"), True),
+            queue_baseline_min_inliers=_as_int(
+                data.get("queue_baseline_min_inliers"), 300, 1),
+            queue_none_streak=_as_int(data.get("queue_none_streak"), 2, 1),
+            continue_btn_keywords=_as_keywords(
+                data.get("continue_btn_keywords"), base.continue_btn_keywords),
+            continue_btn_scale=_as_int(data.get("continue_btn_scale"), 3, 1),
+            queue_dead_confirm=_as_int(data.get("queue_dead_confirm"), 2, 1),
+            queue_dead_recheck=_as_int(data.get("queue_dead_recheck"), 60, 5),
+        )
+
+
+DEFAULT_CONFIG = Config().to_dict()
+
+# ---- 运行期全局变量（兼容旧调用；Monitor 内部改用线程内 Config 快照）----
 NOTIFY_METHOD = DEFAULT_CONFIG["notify_method"]
 MEOW_NICKNAME = DEFAULT_CONFIG["meow_nickname"]
 BARK_URL = DEFAULT_CONFIG["bark_url"]
@@ -84,6 +167,7 @@ NOTIFY_TITLE = DEFAULT_CONFIG["notify_title"]
 NOTIFY_CONTENT = DEFAULT_CONFIG["notify_content"]
 AREA = (0, 0, 0, 0)
 CONTINUE_BTN_AREA = (0, 0, 0, 0)
+RELATIVE_AREA = DEFAULT_CONFIG["relative_area"]
 INTERVAL_MANY = DEFAULT_CONFIG["interval_many"]
 INTERVAL_MID = DEFAULT_CONFIG["interval_mid"]
 INTERVAL_FEW = DEFAULT_CONFIG["interval_few"]
@@ -102,6 +186,8 @@ QUEUE_BASELINE_MIN_INLIERS = DEFAULT_CONFIG["queue_baseline_min_inliers"]
 QUEUE_NONE_STREAK = DEFAULT_CONFIG["queue_none_streak"]
 CONTINUE_BTN_KEYWORDS = tuple(DEFAULT_CONFIG["continue_btn_keywords"])
 CONTINUE_BTN_SCALE = DEFAULT_CONFIG["continue_btn_scale"]
+QUEUE_DEAD_CONFIRM = DEFAULT_CONFIG["queue_dead_confirm"]
+QUEUE_DEAD_RECHECK = DEFAULT_CONFIG["queue_dead_recheck"]
 
 MEOW_API = "https://api.chuckfang.com/{nick}/{title}/{content}"
 SERVERCHAN_API = "https://sctapi.ftqq.com/{key}.send"
@@ -147,32 +233,36 @@ def _as_keywords(value, default):
     return tuple(default)
 
 
+def _as_config(cfg):
+    """接受 dict / Config / None，统一转成 Config。"""
+    if isinstance(cfg, Config):
+        return cfg
+    if cfg is None:
+        return Config()
+    return Config.from_dict(cfg)
+
+
 def load_config(path=None):
     """读取 config.json；不存在就自动生成默认模板。
 
-    返回 (配置字典, 是否新建)。
+    返回 (配置字典, 是否新建)。返回值里的类型都已校验过。
     """
     path = path or CONFIG_FILE
     if not os.path.isfile(path):
-        save_config(DEFAULT_CONFIG, path)
-        return dict(DEFAULT_CONFIG), True
+        save_config(Config(), path)
+        return Config().to_dict(), True
     # utf-8-sig：兼容 Windows 记事本另存为 UTF-8 带 BOM 的情况
     with open(path, "r", encoding="utf-8-sig") as fp:
         data = json.load(fp)
     if not isinstance(data, dict):
         raise ValueError("config.json 顶层必须是一个 JSON 对象")
-    cfg = dict(DEFAULT_CONFIG)
-    for key in DEFAULT_CONFIG:
-        if key in data:
-            cfg[key] = data[key]
-    return cfg, False
+    return Config.from_dict(data).to_dict(), False
 
 
 def save_config(cfg, path=None):
     """把配置写回 config.json（只保留已知字段，避免脏数据）。"""
     path = path or CONFIG_FILE
-    data = dict(DEFAULT_CONFIG)
-    data.update({k: v for k, v in (cfg or {}).items() if k in DEFAULT_CONFIG})
+    data = _as_config(cfg).to_dict()
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(data, fp, ensure_ascii=False, indent=2)
         fp.write("\n")
@@ -180,54 +270,54 @@ def save_config(cfg, path=None):
 
 
 def apply_config(cfg):
-    """把配置字典灌进模块级变量，供各函数直接使用。"""
+    """把配置灌进模块级变量（兼容旧调用；Monitor 内部用线程快照）。"""
     global NOTIFY_METHOD, MEOW_NICKNAME, BARK_URL, SERVERCHAN_KEY
     global CUSTOM_WEBHOOK_URL, NOTIFY_TITLE, NOTIFY_CONTENT
-    global AREA, CONTINUE_BTN_AREA
+    global AREA, CONTINUE_BTN_AREA, RELATIVE_AREA
     global INTERVAL_MANY, INTERVAL_MID, INTERVAL_FEW, INTERVAL_CRITICAL, INTERVAL_RETRY
     global HTTP_TIMEOUT, LOG_FILE, LOG_PATH, SAVE_FAIL_IMAGE
     global INGAME_MIN_INLIERS, INGAME_CHECK_ON_NONE_ONLY
     global QUEUE_BASELINE_MIN_INLIERS, QUEUE_NONE_STREAK
     global CONTINUE_BTN_KEYWORDS, CONTINUE_BTN_SCALE
+    global QUEUE_DEAD_CONFIRM, QUEUE_DEAD_RECHECK
 
-    cfg = cfg or {}
-    method = str(cfg.get("notify_method") or "meow").strip().lower()
-    NOTIFY_METHOD = method if method in ("meow", "bark", "serverchan", "custom") else "meow"
-    MEOW_NICKNAME = str(cfg.get("meow_nickname") or "").strip() or PLACEHOLDER_NICKNAME
-    BARK_URL = str(cfg.get("bark_url") or "").strip() or DEFAULT_CONFIG["bark_url"]
-    SERVERCHAN_KEY = str(cfg.get("serverchan_key") or "").strip() or PLACEHOLDER_SERVERCHAN
-    CUSTOM_WEBHOOK_URL = str(cfg.get("custom_webhook_url") or "").strip()
-    NOTIFY_TITLE = (str(cfg.get("notify_title") or "").strip()
-                    or DEFAULT_CONFIG["notify_title"])
-    NOTIFY_CONTENT = (str(cfg.get("notify_content") or "").strip()
-                      or DEFAULT_CONFIG["notify_content"])
+    c = _as_config(cfg)
+    NOTIFY_METHOD = c.notify_method
+    MEOW_NICKNAME = c.meow_nickname
+    BARK_URL = c.bark_url
+    SERVERCHAN_KEY = c.serverchan_key
+    CUSTOM_WEBHOOK_URL = c.custom_webhook_url
+    NOTIFY_TITLE = c.notify_title
+    NOTIFY_CONTENT = c.notify_content
 
-    AREA = _as_tuple4(cfg.get("area"), (0, 0, 0, 0))
-    CONTINUE_BTN_AREA = _as_tuple4(cfg.get("continue_btn_area"), (0, 0, 0, 0))
+    AREA = c.area
+    CONTINUE_BTN_AREA = c.continue_btn_area
+    RELATIVE_AREA = c.relative_area
 
-    INTERVAL_MANY = _as_int(cfg.get("interval_many"), 900, 1)
-    INTERVAL_MID = _as_int(cfg.get("interval_mid"), 900, 1)
-    INTERVAL_FEW = _as_int(cfg.get("interval_few"), 120, 1)
-    INTERVAL_CRITICAL = _as_int(cfg.get("interval_critical"), 60, 1)
-    INTERVAL_RETRY = _as_int(cfg.get("interval_retry"), 60, 1)
+    INTERVAL_MANY = c.interval_many
+    INTERVAL_MID = c.interval_mid
+    INTERVAL_FEW = c.interval_few
+    INTERVAL_CRITICAL = c.interval_critical
+    INTERVAL_RETRY = c.interval_retry
 
-    HTTP_TIMEOUT = _as_int(cfg.get("http_timeout"), 10, 1)
-    LOG_FILE = str(cfg.get("log_file") or "squad_queue.log")
+    HTTP_TIMEOUT = c.http_timeout
+    LOG_FILE = c.log_file
     LOG_PATH = os.path.join(BASE_DIR, LOG_FILE)
-    SAVE_FAIL_IMAGE = _as_bool(cfg.get("save_fail_image"), False)
+    SAVE_FAIL_IMAGE = c.save_fail_image
 
-    INGAME_MIN_INLIERS = _as_int(cfg.get("ingame_min_inliers"), 150, 1)
-    INGAME_CHECK_ON_NONE_ONLY = _as_bool(cfg.get("ingame_check_on_none_only"), False)
-    QUEUE_BASELINE_MIN_INLIERS = _as_int(cfg.get("queue_baseline_min_inliers"), 300, 1)
-    QUEUE_NONE_STREAK = _as_int(cfg.get("queue_none_streak"), 2, 1)
-    CONTINUE_BTN_KEYWORDS = _as_keywords(cfg.get("continue_btn_keywords"),
-                                         DEFAULT_CONFIG["continue_btn_keywords"])
-    CONTINUE_BTN_SCALE = _as_int(cfg.get("continue_btn_scale"), 3, 1)
-    return cfg
+    INGAME_MIN_INLIERS = c.ingame_min_inliers
+    INGAME_CHECK_ON_NONE_ONLY = c.ingame_check_on_none_only
+    QUEUE_BASELINE_MIN_INLIERS = c.queue_baseline_min_inliers
+    QUEUE_NONE_STREAK = c.queue_none_streak
+    CONTINUE_BTN_KEYWORDS = c.continue_btn_keywords
+    CONTINUE_BTN_SCALE = c.continue_btn_scale
+    QUEUE_DEAD_CONFIRM = c.queue_dead_confirm
+    QUEUE_DEAD_RECHECK = c.queue_dead_recheck
+    return c.to_dict()
 
 
 def current_config():
-    """把当前运行期配置导回字典（供界面保存/展示）。"""
+    """把当前运行期全局配置导回字典（界面保存/展示用）。"""
     return {
         "notify_method": NOTIFY_METHOD,
         "meow_nickname": MEOW_NICKNAME,
@@ -238,6 +328,7 @@ def current_config():
         "notify_content": NOTIFY_CONTENT,
         "area": list(AREA),
         "continue_btn_area": list(CONTINUE_BTN_AREA),
+        "relative_area": RELATIVE_AREA,
         "interval_many": INTERVAL_MANY,
         "interval_mid": INTERVAL_MID,
         "interval_few": INTERVAL_FEW,
@@ -252,7 +343,28 @@ def current_config():
         "queue_none_streak": QUEUE_NONE_STREAK,
         "continue_btn_keywords": list(CONTINUE_BTN_KEYWORDS),
         "continue_btn_scale": CONTINUE_BTN_SCALE,
+        "queue_dead_confirm": QUEUE_DEAD_CONFIRM,
+        "queue_dead_recheck": QUEUE_DEAD_RECHECK,
     }
+
+
+# ---- 线程内配置快照：Monitor 运行期间只读自己的快照，不碰全局 ----
+_tls = threading.local()
+
+
+def active_config():
+    """当前线程生效的配置：Monitor 线程用快照，其他线程用全局。"""
+    cfg = getattr(_tls, "config", None)
+    if cfg is not None:
+        return cfg
+    return Config.from_dict(current_config())
+
+
+def snapshot_config(cfg=None):
+    """生成配置快照（dict 或 Config 均可）。"""
+    if cfg is None:
+        return Config.from_dict(current_config())
+    return _as_config(cfg)
 # ====================================================================
 
 
@@ -327,18 +439,31 @@ _initial_load()
 # ------------------------------------------------------------------
 # 截图 + OCR
 # ------------------------------------------------------------------
-_sct = None
+_sct_local = threading.local()
 _ocr_engine = None
 
 
 def get_screenshotter():
-    global _sct
-    if _sct is None:
+    """每个线程持有自己的 mss 实例（mss 实例与创建它的线程绑定）。"""
+    sct = getattr(_sct_local, "instance", None)
+    if sct is None:
         import mss
         # mss 10.x 起 mss.mss 改名 mss.MSS，老版本没有 MSS，做兼容
         factory = getattr(mss, "MSS", None) or mss.mss
-        _sct = factory()
-    return _sct
+        sct = factory()
+        _sct_local.instance = sct
+    return sct
+
+
+def close_screenshotter():
+    """释放当前线程的 mss 实例。"""
+    sct = getattr(_sct_local, "instance", None)
+    if sct is not None:
+        try:
+            sct.close()
+        except Exception:
+            pass
+        _sct_local.instance = None
 
 
 def capture(area):
@@ -419,13 +544,24 @@ def ocr_once(image):
     return _texts_from_result(result)
 
 
+STATUS_OK = "ok"
+STATUS_NONE = "none"
+STATUS_QUEUE_DEAD = "queue_dead"
+
+
 def read_position(area):
-    """截图 + OCR，返回排队人数整数；识别不出来返回 None。"""
+    """截图 + OCR，返回 (status, value)。
+
+    status 取值：
+        STATUS_OK          正常名次（>=1），value 为人数
+        STATUS_NONE        没识别到数字（截图失败 / 画面无文字）
+        STATUS_QUEUE_DEAD  识别到 0（裸 0 或 0/0），疑似队列卡死
+    """
     try:
         image = capture(area)
     except Exception as exc:
         log("截图失败：%r" % (exc,))
-        return None
+        return STATUS_NONE, None
 
     # 预处理：放大 2 倍
     try:
@@ -438,23 +574,27 @@ def read_position(area):
         texts = ocr_once(image)
     except Exception as exc:
         log("OCR 失败：%r" % (exc,))
-        return None
+        return STATUS_NONE, None
 
     # 预处理：全角转半角、O/o 当作 0，再取数字
     raw = "".join(t.strip() for t in texts)
-    value = extract_number(raw)
+    status, value = parse_position_text(raw)
 
-    if value is None:
+    if status == STATUS_NONE:
         log("OCR 原始结果：%r —— 没有数字，按识别失败处理" % (raw,))
         if SAVE_FAIL_IMAGE:
             try:
                 image.save(os.path.join(BASE_DIR, "ocr_fail.png"))
             except Exception:
                 pass
-        return None
+        return STATUS_NONE, None
+
+    if status == STATUS_QUEUE_DEAD:
+        log("OCR 原始结果：%r —— 解析为 0（疑似 0/0 队列卡死）" % (raw,))
+        return STATUS_QUEUE_DEAD, 0
 
     log("OCR 原始结果：%r —— 解析为 %d" % (raw, value))
-    return value
+    return STATUS_OK, value
 
 
 def _fix_digit_lookalikes(s):
@@ -476,42 +616,59 @@ def _fix_digit_lookalikes(s):
     return "".join(out)
 
 
-def extract_number(text):
-    """从 OCR 文本里取出排队名次。
+def parse_position_text(text):
+    """把 OCR 文本解析成 (status, value)。
 
-    规则：
-      1. 全角数字/冒号/斜杠先转半角；只有和数字混在一起的 O/o 才当作 0
-      2. 如果框里同时有人数比例（如 "7/12"、"队列：7 / 12"），取斜杠前面的名次
-      3. 否则取第一段连续数字
-    返回 int，取不到返回 None。
+    只有"0/0"和裸"0"算疑似卡死：正常名次从 1 开始，两个 0 说明队列卡死；
+    "0/12" 这种（前面 0、总人数非 0）视为 OCR 误读，按识别失败处理。
     """
-    s = unicodedata.normalize("NFKC", text)
+    s = unicodedata.normalize("NFKC", text or "")
     s = _fix_digit_lookalikes(s)
 
     fraction = re.search(r"(\d+)\s*/\s*(\d+)", s)
     if fraction:
-        return int(fraction.group(1))
+        value = int(fraction.group(1))
+        total = int(fraction.group(2))
+        if value == 0 and total == 0:
+            return STATUS_QUEUE_DEAD, 0
+        if value == 0:
+            # 0/12 这类"第 0 位 / 共 12 人"物理上不存在，
+            # 多半是 10/12 被 OCR 吞了一位数，按识别失败处理，避免误报
+            return STATUS_NONE, None
+        return STATUS_OK, value
 
     match = re.search(r"\d+", s)
     if match:
-        return int(match.group(0))
+        value = int(match.group(0))
+        if value == 0:
+            return STATUS_QUEUE_DEAD, 0
+        return STATUS_OK, value
+    return STATUS_NONE, None
+
+
+def extract_number(text):
+    """从 OCR 文本里取出排队名次（兼容旧调用）。
+
+    取不到返回 None；0 属于异常值，同样返回 None。
+    """
+    status, value = parse_position_text(text)
+    if status == STATUS_OK:
+        return value
     return None
 
 
-# ------------------------------------------------------------------
-# 间隔策略
-# ------------------------------------------------------------------
-def next_interval(count):
+def next_interval(count, cfg=None):
     """根据当前人数决定下一次检查的间隔（秒）。"""
+    c = cfg or active_config()
     if count is None:
-        return INTERVAL_RETRY
+        return c.interval_retry
     if count > 15:
-        return INTERVAL_MANY
+        return c.interval_many
     if count >= 11:
-        return INTERVAL_MID
+        return c.interval_mid
     if count >= 5:
-        return INTERVAL_FEW
-    return INTERVAL_CRITICAL
+        return c.interval_few
+    return c.interval_critical
 
 
 # ------------------------------------------------------------------
@@ -521,16 +678,21 @@ def _is_blank(value):
     return not value or not value.strip()
 
 
-def _meow_configured():
-    return not _is_blank(MEOW_NICKNAME) and PLACEHOLDER_NICKNAME not in MEOW_NICKNAME
+def _meow_configured(cfg=None):
+    c = cfg or active_config()
+    return (not _is_blank(c.meow_nickname)
+            and PLACEHOLDER_NICKNAME not in c.meow_nickname)
 
 
-def _bark_configured():
-    return not _is_blank(BARK_URL) and PLACEHOLDER_BARK not in BARK_URL
+def _bark_configured(cfg=None):
+    c = cfg or active_config()
+    return not _is_blank(c.bark_url) and PLACEHOLDER_BARK not in c.bark_url
 
 
-def _serverchan_configured():
-    return not _is_blank(SERVERCHAN_KEY) and PLACEHOLDER_SERVERCHAN not in SERVERCHAN_KEY
+def _serverchan_configured(cfg=None):
+    c = cfg or active_config()
+    return (not _is_blank(c.serverchan_key)
+            and PLACEHOLDER_SERVERCHAN not in c.serverchan_key)
 
 
 def _response_json(resp):
@@ -573,16 +735,17 @@ def build_serverchan_request(title, content, send_key=None):
     return method, url, payload
 
 
-def send_meow(title, content):
+def send_meow(title, content, cfg=None):
     """鸿蒙 MeoW：200 且 JSON 里 data 不为 false 才算成功。"""
-    if not _meow_configured():
+    c = cfg or active_config()
+    if not _meow_configured(c):
         log("没填 MeoW 昵称（config.json 的 meow_nickname），本次提醒没有发送。")
         return False
 
-    url = build_meow_url(title, content)
+    url = build_meow_url(title, content, c.meow_nickname)
     try:
         import requests
-        resp = requests.get(url, timeout=HTTP_TIMEOUT)
+        resp = requests.get(url, timeout=c.http_timeout)
     except Exception as exc:
         log("发送 MeoW 提醒失败：%r" % (exc,))
         return False
@@ -601,16 +764,17 @@ def send_meow(title, content):
     return True
 
 
-def send_bark(title, content):
+def send_bark(title, content, cfg=None):
     """苹果 Bark：200 且 JSON 里 code == 200 才算成功。"""
-    if not _bark_configured():
+    c = cfg or active_config()
+    if not _bark_configured(c):
         log("没填 Bark 地址（config.json 的 bark_url），本次提醒没有发送。")
         return False
 
-    url = build_bark_url(title, content)
+    url = build_bark_url(title, content, c.bark_url)
     try:
         import requests
-        resp = requests.get(url, timeout=HTTP_TIMEOUT)
+        resp = requests.get(url, timeout=c.http_timeout)
     except Exception as exc:
         log("发送 Bark 提醒失败：%r" % (exc,))
         return False
@@ -629,19 +793,20 @@ def send_bark(title, content):
     return True
 
 
-def send_serverchan(title, content):
+def send_serverchan(title, content, cfg=None):
     """Server酱：200 且 JSON 里 code == 0 才算成功。"""
-    if not _serverchan_configured():
+    c = cfg or active_config()
+    if not _serverchan_configured(c):
         log("没填 SendKey（config.json 的 serverchan_key），本次提醒没有发送。")
         return False
 
-    method, url, payload = build_serverchan_request(title, content)
+    method, url, payload = build_serverchan_request(title, content, c.serverchan_key)
     try:
         import requests
         if method == "POST":
-            resp = requests.post(url, data=payload, timeout=HTTP_TIMEOUT)
+            resp = requests.post(url, data=payload, timeout=c.http_timeout)
         else:
-            resp = requests.get(url, params=payload, timeout=HTTP_TIMEOUT)
+            resp = requests.get(url, params=payload, timeout=c.http_timeout)
     except Exception as exc:
         log("发送 Server酱 提醒失败：%r" % (exc,))
         return False
@@ -660,12 +825,13 @@ def send_serverchan(title, content):
     return True
 
 
-def send_custom(title, content):
+def send_custom(title, content, cfg=None):
     """自定义 Webhook：POST JSON {"title":..., "content":...}，返回 200 即成功。
 
     适配飞书 / 钉钉 / 自建服务等自定义机器人，只要对方接受这个 JSON 结构即可。
     """
-    url = (CUSTOM_WEBHOOK_URL or "").strip()
+    c = cfg or active_config()
+    url = (c.custom_webhook_url or "").strip()
     if not url:
         log("没填自定义 Webhook 地址（config.json 的 custom_webhook_url），本次提醒没有发送。")
         return False
@@ -673,7 +839,7 @@ def send_custom(title, content):
     payload = {"title": title, "content": content}
     try:
         import requests
-        resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+        resp = requests.post(url, json=payload, timeout=c.http_timeout)
     except Exception as exc:
         log("发送自定义 Webhook 失败：%r" % (exc,))
         return False
@@ -687,31 +853,35 @@ def send_custom(title, content):
     return True
 
 
-def render_notify_template(count):
+def render_notify_template(count, cfg=None):
     """把 push 模板里的 {count} 换成实际人数，返回 (标题, 内容)。"""
+    c = cfg or active_config()
     shown = "--" if count is None else str(count)
-    title = (NOTIFY_TITLE or DEFAULT_CONFIG["notify_title"]).replace("{count}", shown)
-    content = (NOTIFY_CONTENT or DEFAULT_CONFIG["notify_content"]).replace("{count}", shown)
+    title = (c.notify_title or DEFAULT_CONFIG["notify_title"]).replace("{count}", shown)
+    content = (c.notify_content or DEFAULT_CONFIG["notify_content"]).replace(
+        "{count}", shown)
     return title, content
 
 
-def send_notification(title, content):
-    """按 NOTIFY_METHOD 选择推送通道，异常一律吞掉并返回 False。"""
-    method = (NOTIFY_METHOD or "meow").strip().lower()
+def send_notification(title, content, cfg=None):
+    """按配置里的 notify_method 选择通道，异常一律吞掉并返回 False。"""
+    c = cfg or active_config()
+    method = (c.notify_method or "meow").strip().lower()
     try:
         if method == "meow":
-            return send_meow(title, content)
+            return send_meow(title, content, c)
         if method == "bark":
-            return send_bark(title, content)
+            return send_bark(title, content, c)
         if method == "serverchan":
-            return send_serverchan(title, content)
+            return send_serverchan(title, content, c)
         if method == "custom":
-            return send_custom(title, content)
+            return send_custom(title, content, c)
     except Exception as exc:
         log("推送出错（%s）：%r" % (method, exc))
         return False
 
-    log("未知的 notify_method：%r，可选 meow / bark / serverchan / custom" % (NOTIFY_METHOD,))
+    log("未知的 notify_method：%r，可选 meow / bark / serverchan / custom"
+        % (c.notify_method,))
     return False
 
 
@@ -719,10 +889,11 @@ TEST_TITLE = "测试通知"
 TEST_CONTENT = "如果你收到这条消息，说明推送配置成功！"
 
 
-def send_test_notification():
-    """发一条测试推送，结果写进日志。供界面的「测试推送」按钮和 --test-notify 使用。"""
-    log("开始发送测试通知（通道：%s）…" % (NOTIFY_METHOD,))
-    ok = send_notification(TEST_TITLE, TEST_CONTENT)
+def send_test_notification(cfg=None):
+    """发一条测试推送，结果写进日志。供界面「测试推送」按钮和 --test-notify 使用。"""
+    c = cfg or active_config()
+    log("开始发送测试通知（通道：%s）…" % (c.notify_method,))
+    ok = send_notification(TEST_TITLE, TEST_CONTENT, c)
     if ok:
         log("测试推送：发送成功")
     else:
@@ -730,17 +901,17 @@ def send_test_notification():
     return ok
 
 
-def notify(title, content, no_notify=False):
+def notify(title, content, no_notify=False, cfg=None):
     if no_notify:
         log("[--no-notify] 本应发送：%s | %s" % (title, content))
         return True
-    return send_notification(title, content)
+    return send_notification(title, content, cfg)
 
 
 # ------------------------------------------------------------------
 # 右下角按钮检测（优先于截图匹配）
 # ------------------------------------------------------------------
-def read_continue_button(area):
+def read_continue_button(area, cfg=None):
     """OCR 右下角按钮区域。
 
     返回 (是否命中关键字, 识别到的文字)。
@@ -753,33 +924,35 @@ def read_continue_button(area):
     except Exception as exc:
         log("右下角按钮截图失败：%r" % (exc,))
         return False, ""
+    c = cfg or active_config()
     try:
         from PIL import Image
-        img = img.resize((img.width * CONTINUE_BTN_SCALE,
-                          img.height * CONTINUE_BTN_SCALE), Image.LANCZOS)
+        img = img.resize((img.width * c.continue_btn_scale,
+                          img.height * c.continue_btn_scale), Image.LANCZOS)
         texts = ocr_once(img)
     except Exception as exc:
         log("右下角按钮 OCR 失败：%r" % (exc,))
         return False, ""
 
     text = "".join(t.strip() for t in texts)
-    for keyword in CONTINUE_BTN_KEYWORDS:
+    for keyword in c.continue_btn_keywords:
         if keyword in text:
             return True, text
     return False, text
 
 
-def inspect_continue_button(area, wanted=True):
+def inspect_continue_button(area, wanted=True, cfg=None):
     """包装一层日志，返回是否命中；识别不到文字时静默返回 False。"""
     if not wanted:
         return False
-    hit, text = read_continue_button(area)
+    c = cfg or active_config()
+    hit, text = read_continue_button(area, c)
     if hit:
         log("右下角按钮识别到：%r" % (text,))
         return True
     if text:
         log("右下角按钮区域文字：%r（未命中 %s）"
-            % (text, "/".join(CONTINUE_BTN_KEYWORDS)))
+            % (text, "/".join(c.continue_btn_keywords)))
     return False
 
 
@@ -982,6 +1155,66 @@ def window_title_at(x, y):
     return window_info_at(x, y)[0]
 
 
+def _process_name_of_window(hwnd):
+    """返回窗口所属进程名（如 SquadGame.exe），取不到返回空串。"""
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return ""
+
+
+def find_game_window():
+    """找《战术小队》的顶层窗口（按进程名 Squad* 匹配），找不到返回 0。"""
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        found = {"hwnd": 0}
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _param):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            name = _process_name_of_window(hwnd).lower()
+            if name.startswith("squad"):
+                found["hwnd"] = hwnd
+                return False
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        return found["hwnd"]
+    except Exception:
+        return 0
+
+
+def game_client_origin(hwnd):
+    """游戏窗口客户区左上角的屏幕坐标，返回 (x, y)。"""
+    if not hwnd:
+        return 0, 0
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        pt = wintypes.POINT(0, 0)
+        user32.ClientToScreen(hwnd, ctypes.byref(pt))
+        return int(pt.x), int(pt.y)
+    except Exception:
+        return 0, 0
+
+
 def game_window_on_top(area):
     """排队数字那一块当前是不是游戏窗口在最上层（判断有没有被别的窗口挡住）。
 
@@ -1017,14 +1250,15 @@ def inspect_screen(detector, area, count, state):
     except Exception as exc:
         return False, "特征提取失败：%r" % (exc,)
 
+    c = active_config()
     scores = detector.scores_from(kp, des)
     best_name, best = "", 0
     if scores:
         best_name, best = max(scores.items(), key=lambda kv: kv[1])
 
-    if best >= INGAME_MIN_INLIERS:
+    if best >= c.ingame_min_inliers:
         return True, ("与参考图 %s 匹配 %d 个特征点（阈值 %d）"
-                      % (best_name, best, INGAME_MIN_INLIERS))
+                      % (best_name, best, c.ingame_min_inliers))
 
     if count is not None:
         # 还在排队：记下这张画面当作"排队基准"，并清空失败计数
@@ -1036,12 +1270,12 @@ def inspect_screen(detector, area, count, state):
     # 读不到数字：累计次数，连续多次且画面和排队基准明显不符 -> 判定进服
     state["none_streak"] += 1
     baseline_des = state.get("baseline_des")
-    if baseline_des is not None and state["none_streak"] >= QUEUE_NONE_STREAK:
+    if baseline_des is not None and state["none_streak"] >= c.queue_none_streak:
         base = detector._inliers(kp, des, state["baseline_kp"], baseline_des)
-        if base < QUEUE_BASELINE_MIN_INLIERS:
+        if base < c.queue_baseline_min_inliers:
             return True, ("连续 %d 次读不到数字，且与排队基准画面只匹配 %d 点"
                           "（< %d），画面明显不是排队界面"
-                          % (state["none_streak"], base, QUEUE_BASELINE_MIN_INLIERS))
+                          % (state["none_streak"], base, c.queue_baseline_min_inliers))
 
     return False, ("与 %s 匹配 %d 点，未达阈值（连续读不到数字 %d 次）"
                    % (best_name or "-", best, state["none_streak"]))
@@ -1064,18 +1298,18 @@ def check_area(area):
 class Monitor(object):
     """后台监控循环。
 
-    放在 threading.Thread 里跑，通过 emit(kind, payload) 把事件抛给界面：
-        emit("state",  {"state": "running"/"stopped", "reason": ...})
-        emit("status", {"count", "interval", "next_at", "next_label"})
-    日志本身由全局 log() 经由 set_event_sink 转发，不需要额外处理。
+    构造函数接收一份配置快照（Config），运行期间只读这份快照，
+    不依赖模块级全局变量（Issue 7 的迁移第一步）。
     """
 
-    def __init__(self, area, simulate=None, no_notify=False, emit=None, stop_event=None):
+    def __init__(self, area, simulate=None, no_notify=False, emit=None,
+                 stop_event=None, config=None):
         self.area = tuple(area)
         self.simulate = list(simulate) if simulate else None
         self.no_notify = no_notify
         self.emit = emit
         self.stop_event = stop_event or threading.Event()
+        self.config = snapshot_config(config)
         self.state = {"baseline_kp": None, "baseline_des": None, "none_streak": 0}
 
     def stop(self):
@@ -1100,8 +1334,20 @@ class Monitor(object):
                 return True
             time.sleep(min(0.2, remaining))
 
+    def _resolve_area(self, area):
+        """relative_area 开启时，把"相对游戏窗口"的坐标换算成当前屏幕坐标。"""
+        if not self.config.relative_area:
+            return area
+        hwnd = find_game_window()
+        if not hwnd:
+            return area
+        ox, oy = game_client_origin(hwnd)
+        x1, y1, x2, y2 = area
+        return (ox + x1, oy + y1, ox + x2, oy + y2)
+
     def run(self):
         check_area(self.area)
+        _tls.config = self.config          # 本线程只读这份快照
         set_event_sink(self._event)
         self._event("state", {"state": "running"})
         reason = "已停止"
@@ -1113,28 +1359,36 @@ class Monitor(object):
             log("监控线程异常：%r" % (exc,))
             reason = "异常：%r" % (exc,)
         finally:
+            close_screenshotter()          # 释放本线程的 mss 实例
+            _tls.config = None
             set_event_sink(None)
             log("监控结束。")
             self._event("state", {"state": "stopped", "reason": reason})
         return 0
 
     def _loop(self):
-        area = self.area
+        cfg = self.config
         no_notify = self.no_notify
         simulating = self.simulate is not None
         simulate_list = list(self.simulate) if simulating else []
 
+        area = self._resolve_area(self.area)
+        if cfg.relative_area:
+            log("坐标模式：相对游戏窗口（本次换算为 %r）" % (area,))
+
         log("=" * 60)
         log("开始监控排队位置，区域 = %r" % (area,))
         log(">15 人：%s；11~15 人：%s；5~10 人：%s；1~4 人：%s；识别失败：%s"
-            % (fmt_interval(INTERVAL_MANY), fmt_interval(INTERVAL_MID),
-               fmt_interval(INTERVAL_FEW), fmt_interval(INTERVAL_CRITICAL),
-               fmt_interval(INTERVAL_RETRY)))
-        log("推送方式：%s" % (NOTIFY_METHOD,))
+            % (fmt_interval(cfg.interval_many), fmt_interval(cfg.interval_mid),
+               fmt_interval(cfg.interval_few), fmt_interval(cfg.interval_critical),
+               fmt_interval(cfg.interval_retry)))
+        log("推送方式：%s" % (cfg.notify_method,))
         log("=" * 60)
 
-        alerted_10 = False   # 第一次 ≤10 提醒
-        alerted_5 = False    # 第一次 <5 提醒
+        alerted_10 = False      # 第一次 ≤10 提醒
+        alerted_5 = False       # 第一次 <5 提醒
+        queue_dead_alerted = False   # 0/0 警报只发一次，恢复正常后重置
+        dead_streak = 0              # 连续识别到 0 的次数
 
         detector = None
         if not simulating:
@@ -1145,29 +1399,75 @@ class Monitor(object):
                 detector = None
             if detector is not None:
                 log("进服检测已启用：参考图 %d 张，阈值 %d 个特征点（%s）"
-                    % (len(detector.refs), INGAME_MIN_INLIERS,
-                       "只在读不到数字时比对" if INGAME_CHECK_ON_NONE_ONLY else "每轮都比对"))
+                    % (len(detector.refs), cfg.ingame_min_inliers,
+                       "只在读不到数字时比对" if cfg.ingame_check_on_none_only
+                       else "每轮都比对"))
 
-        continue_area_ok = (CONTINUE_BTN_AREA[2] > CONTINUE_BTN_AREA[0]
-                            and CONTINUE_BTN_AREA[3] > CONTINUE_BTN_AREA[1])
+        continue_base = cfg.continue_btn_area
+        continue_area_ok = (continue_base[2] > continue_base[0]
+                            and continue_base[3] > continue_base[1])
         if not simulating:
             if continue_area_ok:
                 log("右下角按钮检测已启用：区域 %r，关键字 %s"
-                    % (CONTINUE_BTN_AREA, "/".join(CONTINUE_BTN_KEYWORDS)))
+                    % (continue_base, "/".join(cfg.continue_btn_keywords)))
             else:
-                log("右下角按钮区域没配置好：%r，跳过该检测。" % (CONTINUE_BTN_AREA,))
+                log("右下角按钮区域没配置好：%r，跳过该检测。" % (continue_base,))
 
         while not self.stop_event.is_set():
+            area = self._resolve_area(self.area)
             if simulating:
                 if not simulate_list:
                     log("【模拟】序列已走完，停止。")
                     return "模拟序列结束"
-                count = simulate_list.pop(0)
-                log("【模拟】读到人数：%s" % ("None" if count is None else count))
+                token = simulate_list.pop(0)
+                if token is None:
+                    status, count = STATUS_NONE, None
+                elif int(token) == 0:
+                    status, count = STATUS_QUEUE_DEAD, 0
+                else:
+                    status, count = STATUS_OK, int(token)
+                log("【模拟】读到：%s" % ("None" if count is None else count))
             else:
-                count = read_position(area)
+                status, count = read_position(area)
 
-            interval = next_interval(count)
+            # === 0/0 队列卡死：优先于一切数值比较单独处理 ===
+            if status == STATUS_QUEUE_DEAD:
+                dead_streak += 1
+                interval = cfg.queue_dead_recheck
+                log("当前人数：0/0（疑似卡死，第 %d 次）  →  %s 后复查"
+                    % (dead_streak, fmt_interval(interval)))
+                self._event("status", {
+                    "count": 0,
+                    "dead": True,
+                    "interval": interval,
+                    "next_at": time.time() + interval,
+                    "next_label": fmt_interval(interval),
+                })
+                if dead_streak >= cfg.queue_dead_confirm and not queue_dead_alerted:
+                    queue_dead_alerted = True
+                    notify("⚠️ 排队已断开",
+                           "检测到排队显示 0/0，队列可能已卡死，"
+                           "请切回游戏确认后手动重新排队",
+                           no_notify, cfg=cfg)
+                    log("连续 %d 次识别到 0，已发送「排队已断开」警报。" % dead_streak)
+                # 卡死状态下不进服判断、不更新排队基准，避免误报成已进服
+                if simulating:
+                    log("【模拟】跳过等待 %d 秒" % interval)
+                else:
+                    if not self._wait(interval):
+                        log("收到停止请求，监控结束。")
+                        return "手动停止"
+                continue
+
+            # 恢复正常数字（>=1）或识别失败：清空卡死计数
+            dead_streak = 0
+            if status == STATUS_OK and count is not None and count >= 1:
+                if queue_dead_alerted:
+                    queue_dead_alerted = False
+                    log("识别到正常名次 %d，卡死警报标志已重置。" % count)
+
+            interval = next_interval(count, cfg)
+
             shown = "识别失败（None）" if count is None else "%d 人" % count
 
             # --- 打印当前人数 + 下次检查间隔 ---
@@ -1184,17 +1484,26 @@ class Monitor(object):
                 "next_label": fmt_interval(interval),
             })
 
+            # --- 名次回升后重新武装提醒（Issue 1）---
+            if count is not None:
+                if count > 10:
+                    alerted_10 = False
+                if count >= 5:
+                    alerted_5 = False
+
             # --- 优先进服判断：右下角"继续/部署"按钮 ---
             if continue_area_ok and not simulating:
-                if inspect_continue_button(CONTINUE_BTN_AREA):
+                btn_area = self._resolve_area(continue_base)
+                if inspect_continue_button(btn_area, cfg=cfg):
                     notify("战术小队 · 已进入服务器",
                            "检测到右下角继续按钮，快去部署！",
-                           no_notify)
+                           no_notify, cfg=cfg)
                     log("判定已进入服务器（右下角按钮），脚本自动停止。")
                     return "已进入服务器（右下角按钮）"
 
             # --- 进服检测 ---
-            if detector is not None and (count is None or not INGAME_CHECK_ON_NONE_ONLY):
+            if detector is not None and (count is None
+                                         or not cfg.ingame_check_on_none_only):
                 try:
                     ingame, detail = inspect_screen(detector, area, count, self.state)
                 except Exception as exc:
@@ -1203,31 +1512,31 @@ class Monitor(object):
                 if ingame:
                     notify("战术小队 · 已进入服务器",
                            "检测到已进服画面，请立即部署！",
-                           no_notify)
+                           no_notify, cfg=cfg)
                     log("判定已进入服务器，脚本自动停止。")
                     return "已进入服务器（画面匹配）"
 
-            # --- 提醒判断（每档只触发一次）---
+            # --- 提醒判断（每档一次，离开档位后重新武装）---
             if count == 1:
                 # 已经到 1 了，只发一次严重提醒（不再补发 ≤10 / <5 的普通提醒）
                 alerted_10 = True
                 alerted_5 = True
                 notify("战术小队：轮到你了！",
                        "排队位置已经到 1，请立刻确认进入游戏！",
-                       no_notify)
+                       no_notify, cfg=cfg)
                 log("已到 1 号位，脚本自动停止。")
                 return "已到 1 号位"
             else:
-                # 同一轮只发最紧急的一条：先判 <5（更紧急），命中就不再补发 <=10 那条
+                # 同一轮只发最紧急的一条：先判 <5，命中就不再补发 <=10 那条
                 if count is not None and count < 5 and not alerted_5:
                     alerted_5 = True
                     alerted_10 = True
-                    title, content = render_notify_template(count)
-                    notify(title, content, no_notify)
+                    title, content = render_notify_template(count, cfg)
+                    notify(title, content, no_notify, cfg=cfg)
                 elif count is not None and count <= 10 and not alerted_10:
                     alerted_10 = True
-                    title, content = render_notify_template(count)
-                    notify(title, content, no_notify)
+                    title, content = render_notify_template(count, cfg)
+                    notify(title, content, no_notify, cfg=cfg)
 
             if simulating:
                 log("【模拟】跳过等待 %d 秒" % interval)
@@ -1236,7 +1545,6 @@ class Monitor(object):
                     log("收到停止请求，监控结束。")
                     return "手动停止"
         return "手动停止"
-
 
 def run(area, simulate=None, no_notify=False):
     """命令行兼容入口。"""
