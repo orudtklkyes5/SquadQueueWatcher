@@ -1,0 +1,18 @@
+# 《战术小队》排队监控 —— 第三方依赖
+#
+# 安装：
+#     pip install -r requirements.txt
+#
+# 说明：
+#     rapidocrlite 目前只有预发布版本，所以这里钉死具体版本号
+#     （5.0.0a17）。不写版本号时 pip 默认会跳过预发布版本，导致装不上。
+#
+#     除 rapidocrlite 外，其余版本均为下限，pip 会自动挑兼容的版本。
+
+rapidocrlite==5.0.0a17
+mss>=10.0
+pillow>=10.0
+requests>=2.28
+numpy>=1.24
+opencv-python-headless>=4.8
+customtkinter>=5.2
