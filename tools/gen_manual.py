@@ -13,7 +13,7 @@ if BASE not in sys.path:
 
 from app import HELP_TEXTS, MANUAL_HEADER, MANUAL_FOOTER  # noqa: E402
 
-SECTIONS = ("status", "controls", "push", "area", "log")
+SECTIONS = ("status", "controls", "push", "strategy", "area", "log")
 RULE = "=" * 64
 
 

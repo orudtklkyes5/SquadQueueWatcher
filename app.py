@@ -53,6 +53,7 @@ if getattr(sys, "frozen", False):
     # 打包成 exe 后，配置和日志要落在 exe 所在目录，而不是临时解包目录
     core.BASE_DIR = BASE_DIR
     core.CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+    core.LOG_PATH = os.path.join(BASE_DIR, core.LOG_FILE)
     try:
         _cfg, _created = core.load_config()
         core.apply_config(_cfg)
@@ -176,11 +177,55 @@ HELP_TEXTS = {
 【测试推送】
   填好后点「🧪 测试推送」立即发一条，日志会写明成功或失败原因。
 """),
+    "strategy": (
+        "监控策略与提醒",
+        """【默认档（未达档位）】
+  名次还没到第一档时，按这里的秒数轮询（默认 900 秒 = 15 分钟）。
+
+【第一档 / 第二档】
+  每档 = 比较符号 + 人数 + 轮询间隔 + 推送文案，四者绑在一起：
+    名次满足条件 -> 用这一档的间隔轮询，并推送这一档的文案。
+  例：[第一档 <= 10] 人，每 [180] 秒查一次，文案「排队位置：{count}」。
+  三档按「第三档 -> 第二档 -> 第一档」的顺序判断，越靠前的档位优先。
+  名次回升、条件不再成立时该档自动复位，下次再满足还会提醒。
+  人数填 0 或留空 = 关闭该档；开启的档位人数必须大于 1。
+
+【最终档（== 1）】
+  名次到 1 时直接推送到号文案并停止监控。
+
+【特殊重试】
+  识别失败：截图/OCR 读不到数字时的重试间隔。
+  卡死断线：识别到 0/0（疑似队列卡死）时的复查间隔。
+
+【间隔单位 / 确定】
+  右上角可切「秒 / 分钟」，改完点「确定」会立即保存，
+  并让正在运行的监控马上重新检查、按新间隔重新倒数。
+"""),
     "area": (
         "推送文案 与 识别区域",
-        """【推送标题 / 推送内容】
-  支持 {count} 占位符，发送时替换成当前人数。
+        """【提醒条件（符号 + 人数）】
+  每档都是「符号 + 人数」：如 [<=] [10] 表示名次 <= 10 时提醒一次。
+  可选符号：<=  <  ==  >=  >    （空着按 <= 处理）
+  条件不再成立时自动复位，下一轮再满足还会提醒：
+    <= 10  -> 名次回到 11 及以上复位
+    <  10  -> 名次回到 10 及以上复位
+    == 10  -> 名次不等于 10 就复位
+    >= 10  -> 名次掉到 9 及以下复位
+    >  10  -> 名次掉到 10 及以下复位
+  人数填 0 或留空 = 关闭该档；开启的档位人数必须大于 1。
+  两档都用 <= / < 时，第一档阈值要大于第二档；用 == / >= / > 时不强制大小。
+
+【两档各自的文案】
+  「关键节点文案」里的第一档 / 第二档各有独立标题与内容，
+  留空则回落到上面的「推送标题 / 推送内容」。
+
+【推送标题 / 推送内容】
+  两档普通提醒共用的模板，支持 {count} 占位符。
   例：「当前排队位置：{count}，请及时确认！」。
+
+【关键节点文案】
+  到号（== 1）、进服、0/0 断线三种提醒各自有独立的标题与内容，
+  全部支持 {count}，留空则使用默认文案。
 
 【排队区域】
   必填。点「🔲 框选名次」，只框住斜杠前面那个名次数字。
@@ -346,6 +391,7 @@ class App(ctk.CTk):
         self.vars = {}
         self.unit_var = ctk.StringVar(value="秒")
         self.unit_hints = []
+        self._sec_cache = {}          # 每个间隔字段的精确秒数（避免分钟取整导致往返漂移）
         self._unit_flag = "sec"
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -363,7 +409,8 @@ class App(ctk.CTk):
         self.after(80, self._drain_events)
         self.after(250, self._tick_countdown)
 
-        self._append_log("[界面] 就绪。配置来自 config.json")
+        core.log("[启动] SquadQueueWatcher v%s" % core.VERSION)
+        self._append_log("[界面] 就绪。版本 v%s，配置来自 config.json" % core.VERSION)
 
         # 首次运行先要求同意免责声明，同意了才继续
         if self._has_agreed():
@@ -568,10 +615,22 @@ class App(ctk.CTk):
             win, text="关闭", width=100, height=34, corner_radius=8,
             font=_font(12, "bold"), fg_color=COLOR_CARD_2, hover_color="#2A3242",
             text_color=COLOR_TEXT, border_width=1, border_color=COLOR_BORDER,
-            command=win.destroy,
+            command=lambda: self._close_help(win),
         ).pack(pady=(0, 16))
         win.lift()
         win.focus_force()
+
+    def _close_help(self, win):
+        """关闭说明窗口，并在主线程立刻回收 Tk 对象（避免工作线程 GC 到它们）。"""
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
 
     def _show_easter_egg(self):
         messagebox.showinfo(
@@ -722,6 +781,9 @@ class App(ctk.CTk):
         self.vars[key] = var
         return entry
 
+    INTERVAL_KEYS = ("interval_default", "interval_stage1", "interval_stage2",
+                     "interval_stage3", "interval_retry", "queue_dead_recheck")
+
     def _build_config(self):
         wrap = ctk.CTkFrame(self, fg_color="transparent")
         wrap.pack(fill="both", expand=True, padx=16, pady=(0, 12))
@@ -780,7 +842,7 @@ class App(ctk.CTk):
             font=_font(11), text_color=COLOR_MUTED,
         ).pack(anchor="w", padx=14, pady=(2, 12))
 
-        # ---- 右：推送文案（上） + 识别区域 + 间隔 ----
+        # ---- 右：推送文案 + 识别区域 ----
         area_card = self._section(wrap, "✍️ 推送文案 与 🎯 识别区域",
                                   help_key="area")
         area_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
@@ -822,38 +884,12 @@ class App(ctk.CTk):
             border_color=COLOR_BORDER, command=self.convert_to_relative,
         ).pack(side="left", padx=(10, 0))
 
-        ctk.CTkFrame(area_card, fg_color=COLOR_BORDER, height=1).pack(
-            fill="x", padx=14, pady=8)
+        # ---- 第二行：监控策略与提醒（阈值 + 间隔 + 文案，合并在一起）----
+        strat = self._section(wrap, "🎯 监控策略与提醒", help_key="strategy")
+        strat.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
 
-        intervals = ctk.CTkFrame(area_card, fg_color="transparent")
-        intervals.pack(fill="x", padx=14, pady=(2, 4))
-
-        def small(label, key, hint):
-            box = ctk.CTkFrame(intervals, fg_color="transparent")
-            box.pack(side="left", padx=(0, 8))
-            ctk.CTkLabel(box, text=label, font=_font(11),
-                         text_color=COLOR_MUTED).pack(anchor="w")
-            var = ctk.StringVar()
-            ctk.CTkEntry(box, textvariable=var, width=58, height=30,
-                         corner_radius=8, fg_color=COLOR_CARD_2,
-                         border_color=COLOR_BORDER, border_width=1,
-                         font=_font(12)).pack()
-            hint_label = ctk.CTkLabel(box, text=hint, font=_font(10),
-                                      text_color="#5C6478")
-            hint_label.pack(anchor="w")
-            self.unit_hints.append(hint_label)
-            self.vars[key] = var
-
-        small("> 15 人", "interval_many", "秒")
-        small("11~15 人", "interval_mid", "秒")
-        small("5~10 人", "interval_few", "秒")
-        small("1~4 人", "interval_critical", "秒")
-        small("识别失败", "interval_retry", "秒")
-        small("读到 0/0", "queue_dead_recheck", "秒")
-
-        # 单位切换放在人数档位输入框的下方
-        unit_row = ctk.CTkFrame(area_card, fg_color="transparent")
-        unit_row.pack(fill="x", padx=14, pady=(6, 12))
+        unit_row = ctk.CTkFrame(strat, fg_color="transparent")
+        unit_row.pack(fill="x", padx=14, pady=(2, 4))
         ctk.CTkLabel(unit_row, text="间隔单位", width=96, anchor="w",
                      font=_font(12), text_color=COLOR_MUTED).pack(side="left")
         ctk.CTkSegmentedButton(
@@ -869,13 +905,148 @@ class App(ctk.CTk):
             text_color="#FFFFFF", command=self.apply_intervals,
         ).pack(side="left", padx=(10, 0))
         ctk.CTkLabel(
-            unit_row, text="确认后立即重新检查，倒计时按新间隔重算",
+            unit_row, text="改完点确定：立即重新检查，倒计时按新间隔重算",
             font=_font(10), text_color="#5C6478",
         ).pack(side="left", padx=(10, 0))
 
-    INTERVAL_KEYS = ("interval_many", "interval_mid", "interval_few",
-                     "interval_critical", "interval_retry",
-                     "queue_dead_recheck")
+        def unit_hint(parent, text):
+            lbl = ctk.CTkLabel(parent, text=text, font=_font(11),
+                               text_color=COLOR_MUTED)
+            lbl.pack(side="left")
+            self.unit_hints.append(lbl)
+            return lbl
+
+        def interval_entry(parent, key, width=62):
+            var = ctk.StringVar()
+            ctk.CTkEntry(parent, textvariable=var, width=width, height=28,
+                         corner_radius=8, fg_color=COLOR_CARD_2,
+                         border_color=COLOR_BORDER, border_width=1,
+                         font=_font(12)).pack(side="left", padx=(2, 4))
+            self.vars[key] = var
+            return var
+
+        def text_entry(parent, key, width=210):
+            var = ctk.StringVar()
+            ctk.CTkEntry(parent, textvariable=var, height=28,
+                         corner_radius=8, fg_color=COLOR_CARD_2,
+                         border_color=COLOR_BORDER, border_width=1,
+                         font=_font(11)).pack(side="left", fill="x",
+                                              expand=True, padx=(2, 0))
+            self.vars[key] = var
+            return var
+
+        def op_menu(parent, op_var):
+            ctk.CTkOptionMenu(
+                parent, values=list(core.ALERT_OPS), variable=op_var,
+                width=62, height=28, corner_radius=8, font=_font(12),
+                fg_color=COLOR_CARD_2, button_color=COLOR_ACCENT,
+                button_hover_color="#2563EB", dropdown_fg_color=COLOR_CARD_2,
+            ).pack(side="left", padx=(0, 4))
+
+        # 默认档
+        r0 = ctk.CTkFrame(strat, fg_color="transparent")
+        r0.pack(fill="x", padx=14, pady=3)
+        ctk.CTkLabel(r0, text="默认（未达档位）", width=110, anchor="w",
+                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
+        ctk.CTkLabel(r0, text="每", font=_font(11),
+                     text_color=COLOR_MUTED).pack(side="left")
+        interval_entry(r0, "interval_default")
+        unit_hint(r0, "秒查一次")
+
+        # 第一档
+        self.op1_var = ctk.StringVar(value="<=")
+        r1 = ctk.CTkFrame(strat, fg_color="transparent")
+        r1.pack(fill="x", padx=14, pady=3)
+        ctk.CTkLabel(r1, text="第一档", width=110, anchor="w",
+                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
+        op_menu(r1, self.op1_var)
+        interval_entry(r1, "alert_threshold_1", width=58)
+        ctk.CTkLabel(r1, text="人：每", font=_font(11),
+                     text_color=COLOR_MUTED).pack(side="left")
+        interval_entry(r1, "interval_stage1")
+        unit_hint(r1, "秒，文案")
+        text_entry(r1, "notify_content_t1")
+
+        # 第二档
+        self.op2_var = ctk.StringVar(value="<=")
+        r2 = ctk.CTkFrame(strat, fg_color="transparent")
+        r2.pack(fill="x", padx=14, pady=3)
+        ctk.CTkLabel(r2, text="第二档", width=110, anchor="w",
+                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
+        op_menu(r2, self.op2_var)
+        interval_entry(r2, "alert_threshold_2", width=58)
+        ctk.CTkLabel(r2, text="人：每", font=_font(11),
+                     text_color=COLOR_MUTED).pack(side="left")
+        interval_entry(r2, "interval_stage2")
+        unit_hint(r2, "秒，文案")
+        text_entry(r2, "notify_content_t2")
+
+        # 第三档
+        self.op3_var = ctk.StringVar(value="<=")
+        r3 = ctk.CTkFrame(strat, fg_color="transparent")
+        r3.pack(fill="x", padx=14, pady=3)
+        ctk.CTkLabel(r3, text="第三档", width=110, anchor="w",
+                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
+        op_menu(r3, self.op3_var)
+        interval_entry(r3, "alert_threshold_3", width=58)
+        ctk.CTkLabel(r3, text="人：每", font=_font(11),
+                     text_color=COLOR_MUTED).pack(side="left")
+        interval_entry(r3, "interval_stage3")
+        unit_hint(r3, "秒，文案")
+        text_entry(r3, "notify_content_t3")
+
+        # 最终档
+        r3 = ctk.CTkFrame(strat, fg_color="transparent")
+        r3.pack(fill="x", padx=14, pady=3)
+        ctk.CTkLabel(r3, text="最终档（== 1）", width=110, anchor="w",
+                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
+        ctk.CTkLabel(r3, text="停止监控，文案", font=_font(11),
+                     text_color=COLOR_MUTED).pack(side="left")
+        text_entry(r3, "notify_content_1")
+
+        # 特殊重试
+        r4 = ctk.CTkFrame(strat, fg_color="transparent")
+        r4.pack(fill="x", padx=14, pady=(3, 10))
+        ctk.CTkLabel(r4, text="特殊重试", width=110, anchor="w",
+                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
+        ctk.CTkLabel(r4, text="识别失败", font=_font(11),
+                     text_color=COLOR_MUTED).pack(side="left")
+        interval_entry(r4, "interval_retry", width=58)
+        unit_hint(r4, "秒，卡死断线")
+        interval_entry(r4, "queue_dead_recheck", width=58)
+        unit_hint(r4, "秒")
+
+        # ---- 第三行：其余关键节点文案 ----
+        node_card = self._section(wrap, "📝 其他节点文案（支持 {count}）",
+                                  help_key="area")
+        node_card.grid(row=2, column=0, columnspan=2, sticky="nsew",
+                       pady=(8, 0))
+        node_wrap = ctk.CTkFrame(node_card, fg_color="transparent")
+        node_wrap.pack(fill="x", padx=10, pady=(0, 10))
+        node_wrap.grid_columnconfigure(0, weight=1, uniform="node")
+        node_wrap.grid_columnconfigure(1, weight=1, uniform="node")
+
+        def node_group(parent, row, col, title, tkey, ckey):
+            box = ctk.CTkFrame(parent, fg_color="transparent")
+            box.grid(row=row, column=col, sticky="nsew", padx=4, pady=4)
+            ctk.CTkLabel(box, text=title, font=_font(11, "bold"),
+                         text_color=COLOR_MUTED).pack(anchor="w")
+            for label, key in (("标题", tkey), ("内容", ckey)):
+                row2 = ctk.CTkFrame(box, fg_color="transparent")
+                row2.pack(fill="x", pady=2)
+                ctk.CTkLabel(row2, text=label, width=34, anchor="w",
+                             font=_font(11), text_color=COLOR_MUTED).pack(side="left")
+                var = ctk.StringVar()
+                ctk.CTkEntry(row2, textvariable=var, height=28,
+                             corner_radius=8, fg_color=COLOR_CARD_2,
+                             border_color=COLOR_BORDER, border_width=1,
+                             font=_font(11)).pack(side="left", fill="x", expand=True)
+                self.vars[key] = var
+
+        node_group(node_wrap, 0, 0, "进服提醒",
+                   "notify_title_ingame", "notify_content_ingame")
+        node_group(node_wrap, 0, 1, "断线提醒（0/0）",
+                   "notify_title_dead", "notify_content_dead")
 
     def _unit_is_minute(self):
         try:
@@ -893,26 +1064,38 @@ class App(ctk.CTk):
                                 key=key, label=self._FIELD_LABELS.get(key, key))
 
     def _on_unit_change(self, _value=None):
-        """切换单位时把已填数值就地换算显示（config.json 里的秒数不变）。"""
+        """切换单位：数值与标签一起换算，config.json 里仍存秒。"""
         new_unit = "min" if self._unit_is_minute() else "sec"
         prev = getattr(self, "_unit_flag", "sec")
+
         for key in self.INTERVAL_KEYS:
             if key not in self.vars:
                 continue
             raw = str(self.vars[key].get()).strip()
-            if not raw:
-                continue
-            try:
-                number = float(raw)
-            except ValueError:
-                continue
-            seconds = int(round(number * 60)) if prev == "min" else int(round(number))
-            if seconds < 1:
-                seconds = 1
-            self.vars[key].set(self._sec_to_display(seconds))
+            cached = self._sec_cache.get(key)
+
+            # 只有「用户改过」才重新解析，否则沿用精确秒数，
+            # 避免 111 秒 -> 1.9 分 -> 114 秒 这种往返漂移。
+            if raw:
+                expected = sec_to_unit_text(cached, prev) if cached is not None else None
+                if cached is None or raw != expected:
+                    try:
+                        seconds = int(round(float(raw) * 60)) if prev == "min" \
+                            else int(round(float(raw)))
+                    except ValueError:
+                        seconds = cached
+                    if seconds is not None and seconds >= 1:
+                        self._sec_cache[key] = seconds
+
+            if self._sec_cache.get(key) is not None:
+                self.vars[key].set(sec_to_unit_text(self._sec_cache[key], new_unit))
         for hint in self.unit_hints:
             try:
-                hint.configure(text="分钟" if new_unit == "min" else "秒")
+                current = str(hint.cget("text"))
+                if new_unit == "min":
+                    hint.configure(text=current.replace("秒", "分钟"))
+                else:
+                    hint.configure(text=current.replace("分钟", "秒"))
             except Exception:
                 pass
         self._unit_flag = new_unit
@@ -977,6 +1160,21 @@ class App(ctk.CTk):
                     "custom_webhook_url"):
             self.vars[key].set(str(cfg.get(key, "")))
         self.vars["notify_title"].set(str(cfg.get("notify_title", "")))
+        try:
+            self.op1_var.set(core.normalize_op(cfg.get("alert_op_1")))
+            self.op2_var.set(core.normalize_op(cfg.get("alert_op_2")))
+            self.op3_var.set(core.normalize_op(cfg.get("alert_op_3")))
+        except Exception:
+            pass
+        for key in ("alert_threshold_1", "alert_threshold_2", "alert_threshold_3",
+                    "notify_title_1", "notify_content_1",
+                    "notify_title_ingame", "notify_content_ingame",
+                    "notify_title_dead", "notify_content_dead",
+                    "notify_title_t1", "notify_content_t1",
+                    "notify_title_t2", "notify_content_t2"):
+            if key in self.vars:
+                value = cfg.get(key, "")
+                self.vars[key].set("" if value is None else str(value))
         self.relative_var.set(bool(cfg.get("relative_area")))
         self.content_box.delete("1.0", "end")
         self.content_box.insert("1.0", str(cfg.get("notify_content", "")))
@@ -989,7 +1187,12 @@ class App(ctk.CTk):
         for key in self.INTERVAL_KEYS:
             if key not in self.vars:
                 continue
-            self.vars[key].set(self._sec_to_display(cfg.get(key, "") or 0))
+            try:
+                seconds = int(cfg.get(key) or 0)
+            except (TypeError, ValueError):
+                seconds = 0
+            self._sec_cache[key] = seconds
+            self.vars[key].set(self._sec_to_display(seconds))
 
         self._refresh_state_ui("stopped")
         if created:
@@ -1000,10 +1203,12 @@ class App(ctk.CTk):
         "area_x2": "排队区域 x2", "area_y2": "排队区域 y2",
         "continue_x1": "继续按钮 x1", "continue_y1": "继续按钮 y1",
         "continue_x2": "继续按钮 x2", "continue_y2": "继续按钮 y2",
-        "interval_many": "人多间隔", "interval_mid": "中等人间隔",
-        "interval_few": "人少间隔", "interval_critical": "临界间隔",
+        "interval_default": "默认间隔",
+        "interval_stage1": "第一档间隔", "interval_stage2": "第二档间隔",
         "interval_retry": "识别失败间隔",
         "queue_dead_recheck": "读到 0/0 的复查间隔",
+        "alert_threshold_1": "第一档人数",
+        "alert_threshold_2": "第二档人数",
     }
 
     def _form_to_config(self, require_area=True):
@@ -1038,8 +1243,78 @@ class App(ctk.CTk):
             ]
         # 间隔统一以「秒」存进 config.json；界面上可能按分钟填写
         for key in self.INTERVAL_KEYS:
+            if key not in self.vars:
+                continue
+            raw = str(self.vars[key].get()).strip()
+            cached = self._sec_cache.get(key)
+            unit = "min" if self._unit_is_minute() else "sec"
+            if cached is not None and raw == sec_to_unit_text(cached, unit):
+                cfg[key] = cached          # 没改过，保留精确秒数
+            else:
+                cfg[key] = self._display_to_sec(raw, key)
+                self._sec_cache[key] = cfg[key]
+
+        # 提醒阈值：空或 0 表示关闭该档
+        def threshold(key, label):
+            raw = str(self.vars[key].get()).strip() if key in self.vars else ""
+            if raw == "":
+                return 0
+            try:
+                value = int(float(raw))
+            except ValueError:
+                raise ValueError("%s 必须是整数（0 或留空表示关闭）" % label)
+            if value < 0:
+                raise ValueError("%s 不能是负数" % label)
+            return value
+
+        op1 = str(self.op1_var.get()).strip() or "<="
+        op2 = str(self.op2_var.get()).strip() or "<="
+        op3 = str(self.op3_var.get()).strip() or "<="
+        if op1 not in core.ALERT_OPS:
+            raise ValueError("第一档比较符号不合法：%r（可选 %s）"
+                             % (op1, " ".join(core.ALERT_OPS)))
+        if op2 not in core.ALERT_OPS:
+            raise ValueError("第二档比较符号不合法：%r（可选 %s）"
+                             % (op2, " ".join(core.ALERT_OPS)))
+        if op3 not in core.ALERT_OPS:
+            raise ValueError("第三档比较符号不合法：%r（可选 %s）"
+                             % (op3, " ".join(core.ALERT_OPS)))
+        cfg["alert_op_1"] = op1
+        cfg["alert_op_2"] = op2
+        cfg["alert_op_3"] = op3
+
+        t1 = threshold("alert_threshold_1", "第一档提醒人数")
+        t2 = threshold("alert_threshold_2", "第二档提醒人数")
+        t3 = threshold("alert_threshold_3", "第三档提醒人数")
+        for label, value in (("第一档", t1), ("第二档", t2), ("第三档", t3)):
+            if value and value <= 1:
+                raise ValueError("%s提醒人数必须大于 1（填 0 可关闭该档）" % label)
+        # 只有启用中的档位都用「越来越靠前」的符号时，才要求阈值递减；
+        # 用 == / >= / > 时由玩家自行决定先后，不再强制大小。
+        tiers = [(name, op, val) for name, op, val
+                 in (("第一档", op1, t1), ("第二档", op2, t2), ("第三档", op3, t3))
+                 if val]
+        descending = all(op in ("<=", "<") for _n, op, _v in tiers)
+        if descending:
+            for (n1, _o1, v1), (n2, _o2, v2) in zip(tiers, tiers[1:]):
+                if v1 <= v2:
+                    raise ValueError(
+                        "%s阈值应大于%s（当前 %d 与 %d）。\n"
+                        "如果本就想各自独立判断，请把其中一个符号改成 == / >= / >。"
+                        % (n1, n2, v1, v2))
+        cfg["alert_threshold_1"] = t1
+        cfg["alert_threshold_2"] = t2
+        cfg["alert_threshold_3"] = t3
+
+        # 关键节点文案（支持 {count}）
+        for key in ("notify_title_1", "notify_content_1",
+                    "notify_title_ingame", "notify_content_ingame",
+                    "notify_title_dead", "notify_content_dead",
+                    "notify_title_t1", "notify_content_t1",
+                    "notify_title_t2", "notify_content_t2",
+                    "notify_title_t3", "notify_content_t3"):
             if key in self.vars:
-                cfg[key] = self._display_to_sec(self.vars[key].get(), key)
+                cfg[key] = str(self.vars[key].get()).strip()
 
         if require_area and (cfg["area"][2] <= cfg["area"][0]
                              or cfg["area"][3] <= cfg["area"][1]):
@@ -1143,6 +1418,31 @@ class App(ctk.CTk):
         self.stop_btn.configure(state="disabled")
         self.state_hint.configure(text="正在停止，请稍候…", text_color=COLOR_AMBER)
 
+    # ============================================================
+    # 线程安全：后台线程一律不许直接碰 Tk
+    # ============================================================
+    def _ui(self, func, *args, **kwargs):
+        """把界面操作切回主线程执行。
+
+        注意：Tk 的 after() 本身不是线程安全的，从工作线程调用可能被吞掉，
+        所以跨线程时统一走 events 队列，由主线程的 _drain_events 执行。
+        """
+        if threading.current_thread() is threading.main_thread():
+            try:
+                return func(*args, **kwargs)
+            except Exception:
+                return None
+        try:
+            self.events.put(("__ui__", (func, args, kwargs)))
+        except Exception:
+            pass
+        return None
+
+    def _msgbox(self, kind, title, message):
+        """弹窗统一入口：一定在主线程执行，绝不从工作线程直接弹。"""
+        func = getattr(messagebox, kind, messagebox.showinfo)
+        self._ui(func, title, message)
+
     def _emit_from_thread(self, kind, payload):
         """后台线程只往队列里塞，绝不碰界面控件。"""
         self.events.put((kind, payload))
@@ -1157,9 +1457,18 @@ class App(ctk.CTk):
         self.after(80, self._drain_events)
 
     def _handle_event(self, kind, payload):
-        if kind == "log":
+        if kind == "__ui__":
+            func, args, kwargs = payload
+            try:
+                func(*args, **kwargs)
+            except Exception:
+                pass
+        elif kind == "log":
             self._append_log(payload)
         elif kind == "status":
+            if not self.running:
+                # 已经停止，迟到的轮询结果不再显示，避免"进服了还在跳数字"
+                return
             count = payload.get("count")
             try:
                 if payload.get("manual"):
@@ -1190,10 +1499,16 @@ class App(ctk.CTk):
                 self.monitor = None
                 self.next_at = None
                 self._refresh_state_ui("stopped")
+                # 不管是手动停止、到 1 号位还是自动判定进服，一律清空显示
+                self.next_at = None
                 self.countdown_label.configure(text="--:--", text_color=COLOR_MUTED)
                 self.count_label.configure(text="--", text_color=COLOR_MUTED)
                 try:
                     self.manual_marker.configure(text="")
+                except Exception:
+                    pass
+                try:
+                    self.manual_entry.delete(0, "end")
                 except Exception:
                     pass
                 self.start_btn.configure(state="normal")
@@ -1300,11 +1615,35 @@ class App(ctk.CTk):
         self.after(120, lambda: self._begin_pick(which))
 
     def _begin_pick(self, which):
+        # 先清掉可能残留的旧覆盖层进程，避免叠出多个黑屏窗口
+        self._kill_pick_process()
         try:
             self.withdraw()          # 隐藏主窗口，别挡住游戏
         except Exception:
             pass
+        self._pick_deadline = time.time() + 180
         threading.Thread(target=self._pick_worker, args=(which,), daemon=True).start()
+        self.after(1000, self._pick_watchdog)
+
+    def _kill_pick_process(self):
+        proc = getattr(self, "_pick_proc", None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        self._pick_proc = None
+
+    def _pick_watchdog(self):
+        """框选超时兜底：万一覆盖层卡住，强制结束并把主窗口请回来。"""
+        if not self.picking:
+            return
+        if time.time() < getattr(self, "_pick_deadline", 0):
+            self.after(1000, self._pick_watchdog)
+            return
+        self._kill_pick_process()
+        self._append_log("[界面] 框选超时，已强制关闭覆盖层")
+        self._apply_picked(None, None)
 
     def _restore_window(self):
         """框选结束（无论成功还是取消）后把主窗口恢复并置顶。"""
@@ -1328,14 +1667,23 @@ class App(ctk.CTk):
             else:
                 command = [sys.executable,
                            os.path.join(BASE_DIR, "tools", "find_area.py")]
-            proc = subprocess.run(
-                command,
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                env=env, timeout=300, cwd=BASE_DIR,
+            # 用 Popen 自己管生命周期，超时/退出时都能确保覆盖层被回收
+            self._pick_proc = subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace",
+                env=env, cwd=BASE_DIR,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            try:
+                out, _err = self._pick_proc.communicate(timeout=170)
+            except subprocess.TimeoutExpired:
+                self._pick_proc.kill()
+                out, _err = self._pick_proc.communicate()
+                self.events.put(("log", "[界面] 框选超时，已结束覆盖层进程"))
+            proc = self._pick_proc
+            self._pick_proc = None
             match = re.search(r"\((-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+)\)",
-                              proc.stdout or "")
+                              out or "")
             if match:
                 coords = tuple(int(x) for x in match.groups())
         except Exception as exc:
@@ -1418,6 +1766,7 @@ class App(ctk.CTk):
     # 生命周期
     # ============================================================
     def _on_close(self):
+        self._kill_pick_process()
         if self.monitor is not None:
             try:
                 self.monitor.stop()

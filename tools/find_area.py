@@ -40,6 +40,27 @@ def enable_dpi_awareness():
         pass
 
 
+_MUTEX_HANDLE = None
+
+
+def single_instance_guard():
+    """同一时间只允许一个覆盖层，避免点多次框选叠出多个黑窗。"""
+    global _MUTEX_HANDLE
+    try:
+        kernel32 = ctypes.windll.kernel32
+        ERROR_ALREADY_EXISTS = 183
+        handle = kernel32.CreateMutexW(None, False, "Local\\SquadQueuePicker")
+        if not handle:
+            return True
+        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return False
+        _MUTEX_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
+
 def virtual_screen_rect():
     """返回整个虚拟桌面（含所有显示器）的 (left, top, width, height)。"""
     user32 = ctypes.windll.user32
@@ -77,7 +98,15 @@ class AreaSelector(object):
         self.canvas.bind("<B1-Motion>", self.on_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_release)
         self.canvas.bind("<ButtonPress-3>", lambda e: self.cancel())
+        # Esc 同时绑在根窗口和画布上，焦点在哪都能退出
         root.bind("<Escape>", lambda e: self.cancel())
+        self.canvas.bind("<Escape>", lambda e: self.cancel())
+        self.canvas.bind("<Alt-F4>", lambda e: self.cancel())
+        try:
+            root.protocol("WM_DELETE_WINDOW", self.cancel)
+        except Exception:
+            pass
+        self.canvas.focus_set()
 
     def _draw_hint(self):
         w = self.root.winfo_screenwidth()
@@ -133,11 +162,21 @@ class AreaSelector(object):
             return
 
         self.result = (left, top, right, bottom)
-        self.root.destroy()
+        self._safe_destroy()
 
     def cancel(self):
         self.result = None
-        self.root.destroy()
+        self._safe_destroy()
+
+    def _safe_destroy(self):
+        try:
+            self.root.quit()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
 
 SW_MINIMIZE = 6
@@ -167,6 +206,10 @@ def restore_console(hwnd):
 
 def main():
     enable_dpi_awareness()
+    if not single_instance_guard():
+        print("已有一个框选窗口在运行，本次忽略。")
+        return 1
+
     left, top, width, height = virtual_screen_rect()
 
     root = tk.Tk()
@@ -179,18 +222,36 @@ def main():
     except tk.TclError:
         pass
 
-    selector = AreaSelector(root, left, top)
-
-    # 让覆盖层先画出来，然后把黑色控制台窗口最小化，
-    # 否则控制台会挡在游戏上面，透过半透明层看到的是一片黑底。
-    root.update()
+    selector = None
     hwnd = console_window()
-    minimize_console(hwnd)
+    try:
+        selector = AreaSelector(root, left, top)
 
-    root.focus_force()
-    root.mainloop()
+        # 兜底：万一用户忘了，5 分钟后自动关闭覆盖层，绝不留一个关不掉的黑窗
+        root.after(300000, selector.cancel)
 
-    restore_console(hwnd)
+        # 让覆盖层先画出来，然后把黑色控制台窗口最小化，
+        # 否则控制台会挡在游戏上面，透过半透明层看到的是一片黑底。
+        root.update()
+        minimize_console(hwnd)
+
+        root.focus_force()
+        root.mainloop()
+    except Exception as exc:
+        print("框选异常：%r" % (exc,))
+        try:
+            root.destroy()
+        except Exception:
+            pass
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+        restore_console(hwnd)
+
+    if selector is None:
+        return 1
 
     if selector.result is None:
         print("已取消，没有框选任何区域。")

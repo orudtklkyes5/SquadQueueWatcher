@@ -47,8 +47,46 @@ from urllib.parse import quote
 # 下面这份 DEFAULT_CONFIG 只是"config.json 不存在时自动生成的模板"。
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.0.2"
+VERSION = "1.0.5"
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+
+ALERT_OPS = ("<=", "<", "==", ">=", ">")
+
+
+def normalize_op(op, default="<="):
+    """把符号规范化；非法/空一律回退到默认符号。"""
+    text = str(op or "").strip()
+    return text if text in ALERT_OPS else default
+
+
+def compare(count, op, threshold):
+    """判断当前人数是否满足「op threshold」。"""
+    if count is None:
+        return False
+    op = normalize_op(op)
+    try:
+        threshold = int(threshold)
+    except (TypeError, ValueError):
+        return False
+    if op == "<=":
+        return count <= threshold
+    if op == "<":
+        return count < threshold
+    if op == "==":
+        return count == threshold
+    if op == ">=":
+        return count >= threshold
+    if op == ">":
+        return count > threshold
+    return False
+
+
+def should_reset(count, op, threshold):
+    """条件不再成立时就复位该档位（下一轮还能再提醒）。"""
+    if count is None:
+        return False
+    return not compare(count, op, threshold)
+
 
 @dataclass
 class Config(object):
@@ -59,15 +97,34 @@ class Config(object):
     bark_url: str = "https://api.day.app/YOUR_BARK_KEY/"
     serverchan_key: str = "你的SendKey"
     custom_webhook_url: str = ""
+    alert_op_1: str = "<="            # 第一档比较符号
+    alert_op_2: str = "<="            # 第二档比较符号
+    alert_op_3: str = "<="            # 第三档比较符号
+    alert_threshold_1: int = 10       # 第一档提醒人数（0 = 关闭该档）
+    alert_threshold_2: int = 5        # 第二档提醒人数（0 = 关闭该档）
+    alert_threshold_3: int = 2        # 第三档提醒人数（0 = 关闭该档）
     notify_title: str = "战术小队 · 排队提醒"
     notify_content: str = "当前排队位置：{count}，请及时确认！"
+    notify_title_t1: str = "战术小队 · 排队提醒"
+    notify_content_t1: str = "当前排队位置：{count}，请及时确认！"
+    notify_title_t3: str = "战术小队 · 排队提醒"
+    notify_content_t3: str = "当前排队位置：{count}，请及时确认！"
+    notify_title_t2: str = "战术小队 · 排队提醒"
+    notify_content_t2: str = "当前排队位置：{count}，请及时确认！"
+    notify_title_1: str = "战术小队：轮到你了！"
+    notify_content_1: str = "排队位置已经到 1，请立刻确认进入游戏！"
+    notify_title_ingame: str = "战术小队 · 已进入服务器"
+    notify_content_ingame: str = "检测到已进入服务器，快去部署！"
+    notify_title_dead: str = "⚠️ 排队已断开"
+    notify_content_dead: str = (
+        "检测到排队显示 0/0，队列可能已卡死，请切回游戏确认后手动重新排队")
     area: tuple = (0, 0, 0, 0)
     continue_btn_area: tuple = (0, 0, 0, 0)
     relative_area: bool = False
-    interval_many: int = 900
-    interval_mid: int = 60
-    interval_few: int = 60
-    interval_critical: int = 60
+    interval_default: int = 900      # 没到任何档位时的轮询间隔
+    interval_stage1: int = 180       # 第一档（如 <= 10 人）时的间隔
+    interval_stage2: int = 60        # 第二档（如 <= 5 人）时的间隔
+    interval_stage3: int = 30        # 第三档（如 <= 2 人）时的间隔
     interval_retry: int = 60
     http_timeout: int = 10
     log_file: str = "squad_queue.log"
@@ -76,6 +133,7 @@ class Config(object):
     ingame_check_on_none_only: bool = True
     queue_baseline_min_inliers: int = 300
     queue_none_streak: int = 2
+    none_ingame_streak: int = 5       # 连续读不到数字多少次就判定已进服
     continue_btn_keywords: tuple = ("继续", "繼續", "部署", "开战", "開始")
     continue_btn_scale: int = 3
     queue_dead_confirm: int = 2      # 连续几次识别到 0 才报警
@@ -88,15 +146,33 @@ class Config(object):
             "bark_url": self.bark_url,
             "serverchan_key": self.serverchan_key,
             "custom_webhook_url": self.custom_webhook_url,
+            "alert_op_1": self.alert_op_1,
+            "alert_op_2": self.alert_op_2,
+            "alert_op_3": self.alert_op_3,
+            "alert_threshold_1": self.alert_threshold_1,
+            "alert_threshold_2": self.alert_threshold_2,
+            "alert_threshold_3": self.alert_threshold_3,
             "notify_title": self.notify_title,
             "notify_content": self.notify_content,
+            "notify_title_t1": self.notify_title_t1,
+            "notify_content_t1": self.notify_content_t1,
+            "notify_title_t3": self.notify_title_t3,
+            "notify_content_t3": self.notify_content_t3,
+            "notify_title_t2": self.notify_title_t2,
+            "notify_content_t2": self.notify_content_t2,
+            "notify_title_1": self.notify_title_1,
+            "notify_content_1": self.notify_content_1,
+            "notify_title_ingame": self.notify_title_ingame,
+            "notify_content_ingame": self.notify_content_ingame,
+            "notify_title_dead": self.notify_title_dead,
+            "notify_content_dead": self.notify_content_dead,
             "area": list(self.area),
             "continue_btn_area": list(self.continue_btn_area),
             "relative_area": bool(self.relative_area),
-            "interval_many": self.interval_many,
-            "interval_mid": self.interval_mid,
-            "interval_few": self.interval_few,
-            "interval_critical": self.interval_critical,
+            "interval_default": self.interval_default,
+            "interval_stage1": self.interval_stage1,
+            "interval_stage2": self.interval_stage2,
+            "interval_stage3": self.interval_stage3,
             "interval_retry": self.interval_retry,
             "http_timeout": self.http_timeout,
             "log_file": self.log_file,
@@ -105,6 +181,7 @@ class Config(object):
             "ingame_check_on_none_only": self.ingame_check_on_none_only,
             "queue_baseline_min_inliers": self.queue_baseline_min_inliers,
             "queue_none_streak": self.queue_none_streak,
+            "none_ingame_streak": self.none_ingame_streak,
             "continue_btn_keywords": list(self.continue_btn_keywords),
             "continue_btn_scale": self.continue_btn_scale,
             "queue_dead_confirm": self.queue_dead_confirm,
@@ -125,18 +202,63 @@ class Config(object):
             serverchan_key=(str(data.get("serverchan_key") or "").strip()
                             or PLACEHOLDER_SERVERCHAN),
             custom_webhook_url=str(data.get("custom_webhook_url") or "").strip(),
+            alert_op_1=normalize_op(data.get("alert_op_1")),
+            alert_op_2=normalize_op(data.get("alert_op_2")),
+            alert_op_3=normalize_op(data.get("alert_op_3")),
+            alert_threshold_1=_as_int(data.get("alert_threshold_1"), 10, 0),
+            alert_threshold_2=_as_int(data.get("alert_threshold_2"), 5, 0),
+            alert_threshold_3=_as_int(data.get("alert_threshold_3"), 2, 0),
             notify_title=(str(data.get("notify_title") or "").strip()
                           or base.notify_title),
             notify_content=(str(data.get("notify_content") or "").strip()
                             or base.notify_content),
+            # 两档专属文案：留空 -> 回落到通用「推送标题 / 推送内容」-> 再回落到内置默认
+            notify_title_t1=(str(data.get("notify_title_t1") or "").strip()
+                             or str(data.get("notify_title") or "").strip()
+                             or base.notify_title_t1),
+            notify_content_t1=(str(data.get("notify_content_t1") or "").strip()
+                               or str(data.get("notify_content") or "").strip()
+                               or base.notify_content_t1),
+            notify_title_t3=(str(data.get("notify_title_t3") or "").strip()
+                             or str(data.get("notify_title") or "").strip()
+                             or base.notify_title_t3),
+            notify_content_t3=(str(data.get("notify_content_t3") or "").strip()
+                               or str(data.get("notify_content") or "").strip()
+                               or base.notify_content_t3),
+            notify_title_t2=(str(data.get("notify_title_t2") or "").strip()
+                             or str(data.get("notify_title") or "").strip()
+                             or base.notify_title_t2),
+            notify_content_t2=(str(data.get("notify_content_t2") or "").strip()
+                               or str(data.get("notify_content") or "").strip()
+                               or base.notify_content_t2),
+            notify_title_1=(str(data.get("notify_title_1") or "").strip()
+                            or base.notify_title_1),
+            notify_content_1=(str(data.get("notify_content_1") or "").strip()
+                              or base.notify_content_1),
+            notify_title_ingame=(str(data.get("notify_title_ingame") or "").strip()
+                                 or base.notify_title_ingame),
+            notify_content_ingame=(str(data.get("notify_content_ingame") or "").strip()
+                                   or base.notify_content_ingame),
+            notify_title_dead=(str(data.get("notify_title_dead") or "").strip()
+                               or base.notify_title_dead),
+            notify_content_dead=(str(data.get("notify_content_dead") or "").strip()
+                                 or base.notify_content_dead),
             area=_as_tuple4(data.get("area"), base.area),
             continue_btn_area=_as_tuple4(data.get("continue_btn_area"),
                                          base.continue_btn_area),
             relative_area=_as_bool(data.get("relative_area"), False),
-            interval_many=_as_int(data.get("interval_many"), 900, 1),
-            interval_mid=_as_int(data.get("interval_mid"), 60, 1),
-            interval_few=_as_int(data.get("interval_few"), 60, 1),
-            interval_critical=_as_int(data.get("interval_critical"), 60, 1),
+            # 兼容老配置：没有 interval_default/stage1/stage2 时，
+            # 从旧的 four-tier（many/mid/few/critical）映射过来
+            interval_default=_as_int(
+                data.get("interval_default"),
+                _as_int(data.get("interval_many"), 900, 1), 1),
+            interval_stage1=_as_int(
+                data.get("interval_stage1"),
+                _as_int(data.get("interval_mid"), 180, 1), 1),
+            interval_stage2=_as_int(
+                data.get("interval_stage2"),
+                _as_int(data.get("interval_few"), 60, 1), 1),
+            interval_stage3=_as_int(data.get("interval_stage3"), 30, 1),
             interval_retry=_as_int(data.get("interval_retry"), 60, 1),
             http_timeout=_as_int(data.get("http_timeout"), 10, 1),
             log_file=str(data.get("log_file") or "squad_queue.log"),
@@ -147,6 +269,7 @@ class Config(object):
             queue_baseline_min_inliers=_as_int(
                 data.get("queue_baseline_min_inliers"), 300, 1),
             queue_none_streak=_as_int(data.get("queue_none_streak"), 2, 1),
+            none_ingame_streak=_as_int(data.get("none_ingame_streak"), 5, 2),
             continue_btn_keywords=_as_keywords(
                 data.get("continue_btn_keywords"), base.continue_btn_keywords),
             continue_btn_scale=_as_int(data.get("continue_btn_scale"), 3, 1),
@@ -163,15 +286,33 @@ MEOW_NICKNAME = DEFAULT_CONFIG["meow_nickname"]
 BARK_URL = DEFAULT_CONFIG["bark_url"]
 SERVERCHAN_KEY = DEFAULT_CONFIG["serverchan_key"]
 CUSTOM_WEBHOOK_URL = DEFAULT_CONFIG["custom_webhook_url"]
+ALERT_OP_1 = DEFAULT_CONFIG["alert_op_1"]
+ALERT_OP_2 = DEFAULT_CONFIG["alert_op_2"]
+ALERT_OP_3 = DEFAULT_CONFIG["alert_op_3"]
+ALERT_THRESHOLD_1 = DEFAULT_CONFIG["alert_threshold_1"]
+ALERT_THRESHOLD_2 = DEFAULT_CONFIG["alert_threshold_2"]
+ALERT_THRESHOLD_3 = DEFAULT_CONFIG["alert_threshold_3"]
 NOTIFY_TITLE = DEFAULT_CONFIG["notify_title"]
 NOTIFY_CONTENT = DEFAULT_CONFIG["notify_content"]
+NOTIFY_TITLE_T1 = DEFAULT_CONFIG["notify_title_t1"]
+NOTIFY_CONTENT_T1 = DEFAULT_CONFIG["notify_content_t1"]
+NOTIFY_TITLE_T3 = DEFAULT_CONFIG["notify_title_t3"]
+NOTIFY_CONTENT_T3 = DEFAULT_CONFIG["notify_content_t3"]
+NOTIFY_TITLE_T2 = DEFAULT_CONFIG["notify_title_t2"]
+NOTIFY_CONTENT_T2 = DEFAULT_CONFIG["notify_content_t2"]
+NOTIFY_TITLE_1 = DEFAULT_CONFIG["notify_title_1"]
+NOTIFY_CONTENT_1 = DEFAULT_CONFIG["notify_content_1"]
+NOTIFY_TITLE_INGAME = DEFAULT_CONFIG["notify_title_ingame"]
+NOTIFY_CONTENT_INGAME = DEFAULT_CONFIG["notify_content_ingame"]
+NOTIFY_TITLE_DEAD = DEFAULT_CONFIG["notify_title_dead"]
+NOTIFY_CONTENT_DEAD = DEFAULT_CONFIG["notify_content_dead"]
 AREA = (0, 0, 0, 0)
 CONTINUE_BTN_AREA = (0, 0, 0, 0)
 RELATIVE_AREA = DEFAULT_CONFIG["relative_area"]
-INTERVAL_MANY = DEFAULT_CONFIG["interval_many"]
-INTERVAL_MID = DEFAULT_CONFIG["interval_mid"]
-INTERVAL_FEW = DEFAULT_CONFIG["interval_few"]
-INTERVAL_CRITICAL = DEFAULT_CONFIG["interval_critical"]
+INTERVAL_DEFAULT = DEFAULT_CONFIG["interval_default"]
+INTERVAL_STAGE1 = DEFAULT_CONFIG["interval_stage1"]
+INTERVAL_STAGE2 = DEFAULT_CONFIG["interval_stage2"]
+INTERVAL_STAGE3 = DEFAULT_CONFIG["interval_stage3"]
 INTERVAL_RETRY = DEFAULT_CONFIG["interval_retry"]
 HTTP_TIMEOUT = DEFAULT_CONFIG["http_timeout"]
 LOG_FILE = DEFAULT_CONFIG["log_file"]
@@ -184,6 +325,7 @@ INGAME_MIN_INLIERS = DEFAULT_CONFIG["ingame_min_inliers"]
 INGAME_CHECK_ON_NONE_ONLY = DEFAULT_CONFIG["ingame_check_on_none_only"]
 QUEUE_BASELINE_MIN_INLIERS = DEFAULT_CONFIG["queue_baseline_min_inliers"]
 QUEUE_NONE_STREAK = DEFAULT_CONFIG["queue_none_streak"]
+NONE_INGAME_STREAK = DEFAULT_CONFIG["none_ingame_streak"]
 CONTINUE_BTN_KEYWORDS = tuple(DEFAULT_CONFIG["continue_btn_keywords"])
 CONTINUE_BTN_SCALE = DEFAULT_CONFIG["continue_btn_scale"]
 QUEUE_DEAD_CONFIRM = DEFAULT_CONFIG["queue_dead_confirm"]
@@ -273,11 +415,20 @@ def apply_config(cfg):
     """把配置灌进模块级变量（兼容旧调用；Monitor 内部用线程快照）。"""
     global NOTIFY_METHOD, MEOW_NICKNAME, BARK_URL, SERVERCHAN_KEY
     global CUSTOM_WEBHOOK_URL, NOTIFY_TITLE, NOTIFY_CONTENT
+    global ALERT_THRESHOLD_1, ALERT_THRESHOLD_2, ALERT_THRESHOLD_3
+    global ALERT_OP_1, ALERT_OP_2, ALERT_OP_3
+    global NOTIFY_TITLE_T1, NOTIFY_CONTENT_T1
+    global NOTIFY_TITLE_T2, NOTIFY_CONTENT_T2
+    global NOTIFY_TITLE_T3, NOTIFY_CONTENT_T3
+    global NOTIFY_TITLE_1, NOTIFY_CONTENT_1
+    global NOTIFY_TITLE_INGAME, NOTIFY_CONTENT_INGAME
+    global NOTIFY_TITLE_DEAD, NOTIFY_CONTENT_DEAD
     global AREA, CONTINUE_BTN_AREA, RELATIVE_AREA
-    global INTERVAL_MANY, INTERVAL_MID, INTERVAL_FEW, INTERVAL_CRITICAL, INTERVAL_RETRY
+    global INTERVAL_DEFAULT, INTERVAL_STAGE1, INTERVAL_STAGE2, INTERVAL_STAGE3
+    global INTERVAL_RETRY
     global HTTP_TIMEOUT, LOG_FILE, LOG_PATH, SAVE_FAIL_IMAGE
     global INGAME_MIN_INLIERS, INGAME_CHECK_ON_NONE_ONLY
-    global QUEUE_BASELINE_MIN_INLIERS, QUEUE_NONE_STREAK
+    global QUEUE_BASELINE_MIN_INLIERS, QUEUE_NONE_STREAK, NONE_INGAME_STREAK
     global CONTINUE_BTN_KEYWORDS, CONTINUE_BTN_SCALE
     global QUEUE_DEAD_CONFIRM, QUEUE_DEAD_RECHECK
 
@@ -287,17 +438,35 @@ def apply_config(cfg):
     BARK_URL = c.bark_url
     SERVERCHAN_KEY = c.serverchan_key
     CUSTOM_WEBHOOK_URL = c.custom_webhook_url
+    ALERT_OP_1 = c.alert_op_1
+    ALERT_OP_2 = c.alert_op_2
+    ALERT_OP_3 = c.alert_op_3
+    ALERT_THRESHOLD_1 = c.alert_threshold_1
+    ALERT_THRESHOLD_2 = c.alert_threshold_2
+    ALERT_THRESHOLD_3 = c.alert_threshold_3
     NOTIFY_TITLE = c.notify_title
     NOTIFY_CONTENT = c.notify_content
+    NOTIFY_TITLE_T1 = c.notify_title_t1
+    NOTIFY_CONTENT_T1 = c.notify_content_t1
+    NOTIFY_TITLE_T2 = c.notify_title_t2
+    NOTIFY_TITLE_T3 = c.notify_title_t3
+    NOTIFY_CONTENT_T3 = c.notify_content_t3
+    NOTIFY_CONTENT_T2 = c.notify_content_t2
+    NOTIFY_TITLE_1 = c.notify_title_1
+    NOTIFY_CONTENT_1 = c.notify_content_1
+    NOTIFY_TITLE_INGAME = c.notify_title_ingame
+    NOTIFY_CONTENT_INGAME = c.notify_content_ingame
+    NOTIFY_TITLE_DEAD = c.notify_title_dead
+    NOTIFY_CONTENT_DEAD = c.notify_content_dead
 
     AREA = c.area
     CONTINUE_BTN_AREA = c.continue_btn_area
     RELATIVE_AREA = c.relative_area
 
-    INTERVAL_MANY = c.interval_many
-    INTERVAL_MID = c.interval_mid
-    INTERVAL_FEW = c.interval_few
-    INTERVAL_CRITICAL = c.interval_critical
+    INTERVAL_DEFAULT = c.interval_default
+    INTERVAL_STAGE1 = c.interval_stage1
+    INTERVAL_STAGE2 = c.interval_stage2
+    INTERVAL_STAGE3 = c.interval_stage3
     INTERVAL_RETRY = c.interval_retry
 
     HTTP_TIMEOUT = c.http_timeout
@@ -309,6 +478,7 @@ def apply_config(cfg):
     INGAME_CHECK_ON_NONE_ONLY = c.ingame_check_on_none_only
     QUEUE_BASELINE_MIN_INLIERS = c.queue_baseline_min_inliers
     QUEUE_NONE_STREAK = c.queue_none_streak
+    NONE_INGAME_STREAK = c.none_ingame_streak
     CONTINUE_BTN_KEYWORDS = c.continue_btn_keywords
     CONTINUE_BTN_SCALE = c.continue_btn_scale
     QUEUE_DEAD_CONFIRM = c.queue_dead_confirm
@@ -324,15 +494,33 @@ def current_config():
         "bark_url": BARK_URL,
         "serverchan_key": SERVERCHAN_KEY,
         "custom_webhook_url": CUSTOM_WEBHOOK_URL,
+        "alert_op_1": ALERT_OP_1,
+        "alert_op_2": ALERT_OP_2,
+        "alert_op_3": ALERT_OP_3,
+        "alert_threshold_1": ALERT_THRESHOLD_1,
+        "alert_threshold_2": ALERT_THRESHOLD_2,
+        "alert_threshold_3": ALERT_THRESHOLD_3,
         "notify_title": NOTIFY_TITLE,
         "notify_content": NOTIFY_CONTENT,
+        "notify_title_t1": NOTIFY_TITLE_T1,
+        "notify_content_t1": NOTIFY_CONTENT_T1,
+        "notify_title_t2": NOTIFY_TITLE_T2,
+        "notify_title_t3": NOTIFY_TITLE_T3,
+        "notify_content_t3": NOTIFY_CONTENT_T3,
+        "notify_content_t2": NOTIFY_CONTENT_T2,
+        "notify_title_1": NOTIFY_TITLE_1,
+        "notify_content_1": NOTIFY_CONTENT_1,
+        "notify_title_ingame": NOTIFY_TITLE_INGAME,
+        "notify_content_ingame": NOTIFY_CONTENT_INGAME,
+        "notify_title_dead": NOTIFY_TITLE_DEAD,
+        "notify_content_dead": NOTIFY_CONTENT_DEAD,
         "area": list(AREA),
         "continue_btn_area": list(CONTINUE_BTN_AREA),
         "relative_area": RELATIVE_AREA,
-        "interval_many": INTERVAL_MANY,
-        "interval_mid": INTERVAL_MID,
-        "interval_few": INTERVAL_FEW,
-        "interval_critical": INTERVAL_CRITICAL,
+        "interval_default": INTERVAL_DEFAULT,
+        "interval_stage1": INTERVAL_STAGE1,
+        "interval_stage2": INTERVAL_STAGE2,
+        "interval_stage3": INTERVAL_STAGE3,
         "interval_retry": INTERVAL_RETRY,
         "http_timeout": HTTP_TIMEOUT,
         "log_file": LOG_FILE,
@@ -341,6 +529,7 @@ def current_config():
         "ingame_check_on_none_only": INGAME_CHECK_ON_NONE_ONLY,
         "queue_baseline_min_inliers": QUEUE_BASELINE_MIN_INLIERS,
         "queue_none_streak": QUEUE_NONE_STREAK,
+        "none_ingame_streak": NONE_INGAME_STREAK,
         "continue_btn_keywords": list(CONTINUE_BTN_KEYWORDS),
         "continue_btn_scale": CONTINUE_BTN_SCALE,
         "queue_dead_confirm": QUEUE_DEAD_CONFIRM,
@@ -433,7 +622,11 @@ def _initial_load():
         apply_config(DEFAULT_CONFIG)
 
 
-_initial_load()
+# 只有在「直接当脚本运行」时才在导入阶段读配置。
+# 被 app.py 导入时（尤其是打包后的 exe），此时 CONFIG_FILE 还指向 _internal，
+# 提前加载会把模板写进 _internal，导致 exe 同级与 _internal 各出现一份 config.json。
+if __name__ == "__main__":
+    _initial_load()
 
 
 # ------------------------------------------------------------------
@@ -657,18 +850,40 @@ def extract_number(text):
     return None
 
 
-def next_interval(count, cfg=None):
-    """根据当前人数决定下一次检查的间隔（秒）。"""
+STAGE_DEFAULT = "default"
+STAGE_ONE = "stage1"
+STAGE_TWO = "stage2"
+STAGE_THREE = "stage3"
+STAGE_FINAL = "final"
+
+
+def resolve_stage(count, cfg=None):
+    """按「提醒条件」决定当前处在哪一档，返回 (stage, interval_seconds)。
+
+    顺序：读不到数字 -> 失败重试；到号(1) -> 最终档；
+          第二档条件命中 -> 第二档；第一档命中 -> 第一档；否则默认。
+    这样「提醒条件」和「轮询间隔」就是同一件事，不会各走各的。
+    """
     c = cfg or active_config()
     if count is None:
-        return c.interval_retry
-    if count > 15:
-        return c.interval_many
-    if count >= 11:
-        return c.interval_mid
-    if count >= 5:
-        return c.interval_few
-    return c.interval_critical
+        return "retry", c.interval_retry
+    if count == 1:
+        return STAGE_FINAL, c.interval_stage3
+    t1 = int(c.alert_threshold_1 or 0)
+    t2 = int(c.alert_threshold_2 or 0)
+    t3 = int(c.alert_threshold_3 or 0)
+    if t3 and compare(count, c.alert_op_3, t3):
+        return STAGE_THREE, c.interval_stage3
+    if t2 and compare(count, c.alert_op_2, t2):
+        return STAGE_TWO, c.interval_stage2
+    if t1 and compare(count, c.alert_op_1, t1):
+        return STAGE_ONE, c.interval_stage1
+    return STAGE_DEFAULT, c.interval_default
+
+
+def next_interval(count, cfg=None):
+    """兼容旧调用：返回当前档位对应的间隔（秒）。"""
+    return resolve_stage(count, cfg)[1]
 
 
 # ------------------------------------------------------------------
@@ -851,6 +1066,13 @@ def send_custom(title, content, cfg=None):
 
     log("自定义 Webhook 提醒已发送：%s" % title)
     return True
+
+
+def render_text(title_template, content_template, count):
+    """把任意一对模板里的 {count} 换成人数。"""
+    shown = "--" if count is None else str(count)
+    return (str(title_template or "").replace("{count}", shown),
+            str(content_template or "").replace("{count}", shown))
 
 
 def render_notify_template(count, cfg=None):
@@ -1111,6 +1333,25 @@ class InGameDetector(object):
         return out
 
 
+def prewarm_vision():
+    """把截图/识别需要的重依赖提前导入。
+
+    一定要在**主线程**、**Tk 创建之前**完成：
+    如果留到监控线程里首次 import，numpy 内部可能触发垃圾回收，
+    而回收队列里若恰好有已销毁的 Tk 对象（如帮助窗口的字体），
+    tkinter 的 __del__ 会在工作线程里访问 Tcl → 线程直接卡死。
+    """
+    for name in ("numpy", "mss", "cv2"):
+        try:
+            __import__(name)
+        except Exception:
+            pass
+    try:
+        from PIL import Image  # noqa: F401
+    except Exception:
+        pass
+
+
 def capture_fullscreen_gray():
     """抓整个屏幕（所有显示器），返回灰度 numpy 数组。"""
     import numpy as np
@@ -1267,15 +1508,22 @@ def inspect_screen(detector, area, count, state):
         state["none_streak"] = 0
         return False, "与 %s 匹配 %d 点，未达阈值" % (best_name or "-", best)
 
-    # 读不到数字：累计次数，连续多次且画面和排队基准明显不符 -> 判定进服
+    # 读不到数字：累计次数。两种情况都判定进服：
+    #   1) 有排队基准，且当前画面与基准明显不符（最可靠）
+    #   2) 没有基准（刚开监控就排队失败等），连续 N 次读不到数字也判进服
     state["none_streak"] += 1
+    streak = state["none_streak"]
     baseline_des = state.get("baseline_des")
-    if baseline_des is not None and state["none_streak"] >= c.queue_none_streak:
+
+    if baseline_des is not None and streak >= c.queue_none_streak:
         base = detector._inliers(kp, des, state["baseline_kp"], baseline_des)
         if base < c.queue_baseline_min_inliers:
             return True, ("连续 %d 次读不到数字，且与排队基准画面只匹配 %d 点"
                           "（< %d），画面明显不是排队界面"
-                          % (state["none_streak"], base, c.queue_baseline_min_inliers))
+                          % (streak, base, c.queue_baseline_min_inliers))
+    elif baseline_des is None and streak >= c.none_ingame_streak:
+        return True, ("连续 %d 次读不到数字（无排队基准可比），"
+                      "按进服处理" % streak)
 
     return False, ("与 %s 匹配 %d 点，未达阈值（连续读不到数字 %d 次）"
                    % (best_name or "-", best, state["none_streak"]))
@@ -1335,8 +1583,10 @@ class Monitor(object):
         with self._inject_lock:
             value = self._pending_value
             self._pending_value = None
-        if value is not None:
-            self._wake.clear()
+        # 无论有没有手动修正值，都必须清掉唤醒标志：
+        # update_config() 也会置位它（没有 pending 值），不清就会让 _wait 永远立即返回，
+        # 造成"一秒内疯狂截图 OCR"的死循环。
+        self._wake.clear()
         return value
 
     def _event(self, kind, payload):
@@ -1348,7 +1598,11 @@ class Monitor(object):
             pass
 
     def _wait(self, seconds):
-        """分段等待，随时可以被打断。返回 False 表示收到停止请求。"""
+        """分段等待，随时可以被打断。返回 False 表示收到停止请求。
+
+        注意：只有「手动修正」或「间隔热更新」会提前唤醒，标志由 _take_injection 清掉，
+        正常情况下这里一定会睡满 seconds，不会出现空转。
+        """
         deadline = time.time() + max(0, seconds)
         while True:
             if self.stop_event.is_set():
@@ -1405,15 +1659,33 @@ class Monitor(object):
 
         log("=" * 60)
         log("开始监控排队位置，区域 = %r" % (area,))
-        log(">15 人：%s；11~15 人：%s；5~10 人：%s；1~4 人：%s；识别失败：%s"
-            % (fmt_interval(cfg.interval_many), fmt_interval(cfg.interval_mid),
-               fmt_interval(cfg.interval_few), fmt_interval(cfg.interval_critical),
-               fmt_interval(cfg.interval_retry)))
+        log("默认（未达档位）：%s；第一档：%s；第二档：%s；识别失败：%s；0/0 复查：%s"
+            % (fmt_interval(cfg.interval_default), fmt_interval(cfg.interval_stage1),
+               fmt_interval(cfg.interval_stage2), fmt_interval(cfg.interval_retry),
+               fmt_interval(cfg.queue_dead_recheck)))
         log("推送方式：%s" % (cfg.notify_method,))
         log("=" * 60)
 
-        alerted_10 = False      # 第一次 ≤10 提醒
-        alerted_5 = False       # 第一次 <5 提醒
+        tier1 = int(cfg.alert_threshold_1 or 0)
+        tier2 = int(cfg.alert_threshold_2 or 0)
+        tier3 = int(cfg.alert_threshold_3 or 0)
+        op1 = normalize_op(cfg.alert_op_1)
+        op2 = normalize_op(cfg.alert_op_2)
+        op3 = normalize_op(cfg.alert_op_3)
+        alerted_1 = False       # 第一档（默认 <=10）提醒过没有
+        alerted_2 = False       # 第二档（默认 <=5）提醒过没有
+        alerted_3 = False       # 第三档（默认 <=2）提醒过没有
+        parts = []
+        if tier1:
+            parts.append("第一档 %s %d" % (op1, tier1))
+        if tier2:
+            parts.append("第二档 %s %d" % (op2, tier2))
+        if tier3:
+            parts.append("第三档 %s %d" % (op3, tier3))
+        if parts:
+            log("提醒条件：" + "；".join(parts) + "（到 1 号位仍会提醒）")
+        else:
+            log("提醒条件：三档都已关闭（只有到 1 号位会提醒）")
         queue_dead_alerted = False   # 0/0 警报只发一次，恢复正常后重置
         dead_streak = 0              # 连续识别到 0 的次数
 
@@ -1425,6 +1697,8 @@ class Monitor(object):
                 log("进服检测初始化失败（%r），只保留右下角按钮检测。" % (exc,))
                 detector = None
             if detector is not None:
+                log("进服兜底：连续 %d 次读不到数字即判定已进服"
+                    % cfg.none_ingame_streak)
                 log("进服检测已启用：参考图 %d 张，阈值 %d 个特征点（%s）"
                     % (len(detector.refs), cfg.ingame_min_inliers,
                        "只在读不到数字时比对" if cfg.ingame_check_on_none_only
@@ -1472,9 +1746,9 @@ class Monitor(object):
             if continue_area_ok and not simulating:
                 btn_area = self._resolve_area(continue_base)
                 if inspect_continue_button(btn_area, cfg=cfg):
-                    notify("战术小队 · 已进入服务器",
-                           "检测到右下角继续按钮，快去部署！",
-                           no_notify, cfg=cfg)
+                    title, content = render_text(cfg.notify_title_ingame,
+                                                 cfg.notify_content_ingame, count)
+                    notify(title, content, no_notify, cfg=cfg)
                     log("判定已进入服务器（右下角按钮），脚本自动停止。")
                     return "已进入服务器（右下角按钮）"
 
@@ -1494,10 +1768,9 @@ class Monitor(object):
                 })
                 if dead_streak >= cfg.queue_dead_confirm and not queue_dead_alerted:
                     queue_dead_alerted = True
-                    notify("⚠️ 排队已断开",
-                           "检测到排队显示 0/0，队列可能已卡死，"
-                           "请切回游戏确认后手动重新排队",
-                           no_notify, cfg=cfg)
+                    title, content = render_text(cfg.notify_title_dead,
+                                                 cfg.notify_content_dead, 0)
+                    notify(title, content, no_notify, cfg=cfg)
                     log("连续 %d 次识别到 0，已发送「排队已断开」警报。" % dead_streak)
                 # 卡死状态下不做 SIFT、不更新排队基准、不累加 none_streak
                 if simulating:
@@ -1515,16 +1788,24 @@ class Monitor(object):
                     queue_dead_alerted = False
                     log("识别到正常名次 %d，卡死警报标志已重置。" % count)
 
-            interval = next_interval(count, cfg)
+            stage, interval = resolve_stage(count, cfg)
+            stage_label = {
+                "retry": "识别失败",
+                STAGE_DEFAULT: "默认档",
+                STAGE_ONE: "第一档",
+                STAGE_TWO: "第二档",
+                STAGE_THREE: "第三档",
+                STAGE_FINAL: "最终档",
+            }.get(stage, stage)
 
             shown = "识别失败（None）" if count is None else "%d 人" % count
 
-            # --- 打印当前人数 + 下次检查间隔 ---
+            # --- 打印当前人数 + 所处档位 + 下次检查间隔 ---
             if count == 1:
-                log("当前人数：%s  →  到号了，不再等待" % shown)
+                log("当前人数：%s  →  %s，不再等待" % (shown, stage_label))
             else:
-                log("当前人数：%s  →  下次检查间隔：%s"
-                    % (shown, fmt_interval(interval)))
+                log("当前人数：%s  →  %s，下次检查间隔：%s"
+                    % (shown, stage_label, fmt_interval(interval)))
 
             self._event("status", {
                 "count": count,
@@ -1534,12 +1815,14 @@ class Monitor(object):
                 "next_label": fmt_interval(interval),
             })
 
-            # --- 名次回升后重新武装提醒（Issue 1）---
+            # --- 名次回升后重新武装提醒（阈值可配置）---
             if count is not None:
-                if count > 10:
-                    alerted_10 = False
-                if count >= 5:
-                    alerted_5 = False
+                if tier1 and should_reset(count, op1, tier1):
+                    alerted_1 = False
+                if tier2 and should_reset(count, op2, tier2):
+                    alerted_2 = False
+                if tier3 and should_reset(count, op3, tier3):
+                    alerted_3 = False
 
             # --- 进服检测 ---
             if (detector is not None and not manual
@@ -1550,33 +1833,49 @@ class Monitor(object):
                     ingame, detail = False, "比对出错：%r" % (exc,)
                 log("进服检测：%s" % detail)
                 if ingame:
-                    notify("战术小队 · 已进入服务器",
-                           "检测到已进服画面，请立即部署！",
-                           no_notify, cfg=cfg)
+                    title, content = render_text(cfg.notify_title_ingame,
+                                                 cfg.notify_content_ingame, count)
+                    notify(title, content, no_notify, cfg=cfg)
                     log("判定已进入服务器，脚本自动停止。")
                     return "已进入服务器（画面匹配）"
 
             # --- 提醒判断（每档一次，离开档位后重新武装）---
             if count == 1:
-                # 已经到 1 了，只发一次严重提醒（不再补发 ≤10 / <5 的普通提醒）
-                alerted_10 = True
-                alerted_5 = True
-                notify("战术小队：轮到你了！",
-                       "排队位置已经到 1，请立刻确认进入游戏！",
-                       no_notify, cfg=cfg)
+                # 已经到 1 了，只发一次到号提醒（不再补发两档普通提醒）
+                alerted_1 = True
+                alerted_2 = True
+                alerted_3 = True
+                title, content = render_text(cfg.notify_title_1,
+                                             cfg.notify_content_1, count)
+                notify(title, content, no_notify, cfg=cfg)
                 log("已到 1 号位，脚本自动停止。")
                 return "已到 1 号位"
             else:
-                # 同一轮只发最紧急的一条：先判 <5，命中就不再补发 <=10 那条
-                if count is not None and count < 5 and not alerted_5:
-                    alerted_5 = True
-                    alerted_10 = True
-                    title, content = render_notify_template(count, cfg)
+                # 同一轮只发最紧急的一条：先判第二档，命中就不再补发第一档
+                if (count is not None and tier3 and not alerted_3
+                        and compare(count, op3, tier3)):
+                    alerted_3 = True
+                    alerted_2 = True
+                    alerted_1 = True
+                    title, content = render_text(cfg.notify_title_t3,
+                                                 cfg.notify_content_t3, count)
                     notify(title, content, no_notify, cfg=cfg)
-                elif count is not None and count <= 10 and not alerted_10:
-                    alerted_10 = True
-                    title, content = render_notify_template(count, cfg)
+                    log("触发第三档提醒（%s %d 人，当前 %d）" % (op3, tier3, count))
+                elif (count is not None and tier2 and not alerted_2
+                        and compare(count, op2, tier2)):
+                    alerted_2 = True
+                    alerted_1 = True
+                    title, content = render_text(cfg.notify_title_t2,
+                                                 cfg.notify_content_t2, count)
                     notify(title, content, no_notify, cfg=cfg)
+                    log("触发第二档提醒（%s %d 人，当前 %d）" % (op2, tier2, count))
+                elif (count is not None and tier1 and not alerted_1
+                        and compare(count, op1, tier1)):
+                    alerted_1 = True
+                    title, content = render_text(cfg.notify_title_t1,
+                                                 cfg.notify_content_t1, count)
+                    notify(title, content, no_notify, cfg=cfg)
+                    log("触发第一档提醒（%s %d 人，当前 %d）" % (op1, tier1, count))
 
             if simulating:
                 log("【模拟】跳过等待 %d 秒" % interval)
@@ -1633,3 +1932,7 @@ if __name__ == "__main__":
 #  Developed with ❤️ by 李二牛 (Li Erniu)
 # --------------------------------------------------
 
+
+# 主线程预热重依赖：放在模块末尾，确保函数已定义；
+# 此时 Tk 还沒创建，import 期间的 GC 不会碰到 Tk 对象。
+prewarm_vision()
