@@ -55,6 +55,7 @@
 > - ✅ **不注入游戏进程**：没有 DLL 注入、没有 API Hook、没有修改游戏文件
 > - ✅ **不模拟键鼠**：不发送任何按键或鼠标事件，不会被当成外挂行为
 > - ✅ **不上传游戏数据**：OCR 全程本地完成，截图不会离开你的电脑
+> - 🔒 **截图只在内存里算特征点**：**进服检测所需的全屏截图仅在本地内存中用于计算特征点（SIFT），绝不保存为图片文件，更不会上传到任何服务器。**
 >
 > 唯一会联网的动作，是你自己配置的**手机推送接口**（MeoW / Bark / Server酱），
 > 且只发送「排队名次」这类文本，不含任何截图或游戏数据。
@@ -66,7 +67,7 @@
 
 ## 🚀 快速开始
 
-> 💡 **不想配环境？** 直接去本项目的 **Releases** 页面下载 `SquadQueueWatcher-win64.zip`，
+> 💡 **不想配环境？** 直接去本项目的 **Releases** 页面下载 `SquadQueueWatcher-v1.0.6-win64.zip`，
 > 解压后双击里面的 `SquadQueueWatcher.exe` 即可运行，无需安装 Python 和任何依赖。
 > 压缩包约 120 MB（解压后约 250 MB），首次启动会慢几秒。
 
@@ -165,6 +166,24 @@ python squad_queue_watcher.py
 命令行模式下 `Ctrl+C` 停止，日志同样是 `squad_queue.log`。
 
 ---
+
+### 7. 自行编译 exe（开发者）
+
+想自行编译的开发者，请运行 `build.bat` 即可生成与发布版一致的 exe，保证 exe 与源码完全对应。
+
+脚本等价于下面这条命令（在项目根目录执行）：
+
+```bat
+pyinstaller --noconfirm --clean --onedir --windowed ^
+  --name SquadQueueWatcher ^
+  --collect-all rapidocr --collect-all customtkinter ^
+  --paths "tools" --hidden-import find_area ^
+  --add-data "config.json;." app.py
+```
+
+产物在 `dist\SquadQueueWatcher\SquadQueueWatcher.exe`。
+脚本会自动删掉打进 `_internal` 的 `config.json`，让你首次运行时在 exe 同级目录生成真实配置。
+
 
 ## ⚙️ 配置项速查
 
