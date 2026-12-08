@@ -470,7 +470,7 @@ class App(ctk.CTk):
     # 界面搭建
     # ============================================================
     def _fit_window(self):
-        """算出最小可用尺寸并给个合适的初始大小；之后用户可自由拖动。"""
+        """给一个竖长比例的初始尺寸；之后用户可自由缩放，不再按内容硬撑宽。"""
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
         try:
@@ -493,41 +493,20 @@ class App(ctk.CTk):
             k = 1.0
         self._k = k
 
-        # 先把配置区压到最小，量出「其余内容」要占多少高
-        try:
-            self.cfg_holder.configure(height=88)
-            self.geometry("%dx%d" % (1100, 760))
-            self.update_idletasks()
-            log_phys = self.log_card.winfo_height() if hasattr(self, "log_card") else 0
-            self._other_phys = max(0, self.winfo_reqheight()
-                                   - self.cfg_holder.winfo_height())
-            # 「除配置区和日志区之外」的固定高度
-            self._fixed_phys = max(0, self._other_phys - log_phys)
-        except Exception:
-            self._other_phys = 0
-
-        # 最小尺寸直接取「内容自身请求的尺寸」（此时配置区已压到最小）
-        try:
-            min_w_phys = max(880, min(self.winfo_reqwidth() + 12, 1200))
-            min_h_phys = max(520, min(self.winfo_reqheight() + 12, 820))
-        except Exception:
-            min_w_phys, min_h_phys = 1180 * k, 820 * k
-        min_u_w = int(min_w_phys / k)
-        min_u_h = int(min_h_phys / k)
+        # 最小尺寸取「能放下两列卡片」的固定值，随 DPI 缩放
+        min_u_w = int(780 / k)
+        min_u_h = int(600 / k)
         try:
             self.minsize(min_u_w, min_u_h)
             self.maxsize(32767, 32767)
         except Exception:
             pass
 
-        # 初始大小：默认 1180x820，但不超出工作区
-        # 工作区可能把任务栏算进来，这里再保守留 60px
-        limit_w = max(min_w_phys, min(work_w - 16, screen_w - 16))
-        limit_h = max(min_h_phys, min(work_h - 60, screen_h - 120))
-        u_w = int(min(limit_w, max(700 * k, min_w_phys)) / k)
-        u_h = int(min(limit_h, max(820 * k, min_h_phys)) / k)
-        u_w = max(min_u_w, u_w)
-        u_h = max(min_u_h, u_h)
+        # 初始尺寸：880x960 的竖长比例，按工作区裁剪
+        want_w = int(880 / k)
+        want_h = int(960 / k)
+        u_w = max(min_u_w, min(want_w, int((work_w - 24) / k)))
+        u_h = max(min_u_h, min(want_h, int((work_h - 72) / k)))
 
         try:
             self.geometry("%dx%d" % (u_w, u_h))
@@ -543,11 +522,7 @@ class App(ctk.CTk):
             pass
 
         try:
-            core.log("[界面] 初始窗口 %dx%d，最小 %dx%d，工作区 %dx%d"
-                     % (self.winfo_width(), self.winfo_height(),
-                        min_u_w, min_u_h, work_w, work_h))
-            self._append_log("[界面] 可随时拖动窗口改变大小（最小 %dx%d）"
-                             % (min_u_w, min_u_h))
+            self._append_log("[界面] 尺寸 %dx%d（可自由缩放）" % (u_w, u_h))
         except Exception:
             pass
 
@@ -784,10 +759,10 @@ class App(ctk.CTk):
             self._help_button(head, help_key).pack(side="right")
         return card
 
-    def _field(self, parent, label, key, width=180, placeholder=""):
+    def _field(self, parent, label, key, width=150, placeholder=""):
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=5)
-        ctk.CTkLabel(row, text=label, width=96, anchor="w",
+        row.pack(fill="x", padx=12, pady=5)
+        ctk.CTkLabel(row, text=label, width=84, anchor="w",
                      font=_font(12), text_color=COLOR_MUTED).pack(side="left")
         var = ctk.StringVar()
         entry = ctk.CTkEntry(row, textvariable=var, width=width, height=32,
@@ -821,8 +796,8 @@ class App(ctk.CTk):
 
         wrap = ctk.CTkFrame(self.cfg_scroll, fg_color="transparent")
         wrap.pack(fill="x", expand=True)
-        wrap.grid_columnconfigure(0, weight=1, uniform="cfg")
-        wrap.grid_columnconfigure(1, weight=1, uniform="cfg")
+        wrap.grid_columnconfigure(0, weight=1, uniform="cfg", minsize=0)
+        wrap.grid_columnconfigure(1, weight=1, uniform="cfg", minsize=0)
 
         # ---- 左：推送设置 ----
         push = self._section(wrap, "📱 推送设置", help_key="push")
@@ -858,7 +833,8 @@ class App(ctk.CTk):
         ctk.CTkLabel(
             push, text="鸿蒙填昵称 / iOS 填 Bark / 微信填 SendKey / 机器人填 Webhook",
             font=_font(11), text_color=COLOR_MUTED,
-        ).pack(anchor="w", padx=14, pady=(2, 12))
+            wraplength=360, justify="left", anchor="w",
+        ).pack(fill="x", padx=14, pady=(2, 12))
 
         # ---- 右：推送文案 + 识别区域 ----
         area_card = self._section(wrap, "✍️ 推送文案 与 🎯 识别区域",
@@ -883,7 +859,8 @@ class App(ctk.CTk):
             area_card,
             text="可用变量：{count} (人数)   {delta} (变动)   {direction} (前进/后退)",
             font=_font(10), text_color="#5C6478",
-        ).pack(anchor="w", padx=110, pady=(0, 6))
+            wraplength=300, justify="left", anchor="w",
+        ).pack(fill="x", padx=(84, 12), pady=(0, 6))
 
         ctk.CTkFrame(area_card, fg_color=COLOR_BORDER, height=1).pack(
             fill="x", padx=14, pady=8)
@@ -1240,12 +1217,12 @@ class App(ctk.CTk):
 
     def _xy_row(self, parent, label, prefix):
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=5)
-        ctk.CTkLabel(row, text=label, width=96, anchor="w",
+        row.pack(fill="x", padx=12, pady=5)
+        ctk.CTkLabel(row, text=label, width=84, anchor="w",
                      font=_font(12), text_color=COLOR_MUTED).pack(side="left")
         for name in ("x1", "y1", "x2", "y2"):
             var = ctk.StringVar()
-            ctk.CTkEntry(row, textvariable=var, width=58, height=30,
+            ctk.CTkEntry(row, textvariable=var, width=52, height=30,
                          corner_radius=8, fg_color=COLOR_CARD_2,
                          border_color=COLOR_BORDER, border_width=1,
                          font=_font(12)).pack(side="left", padx=(0, 6))

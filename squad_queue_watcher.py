@@ -47,7 +47,7 @@ from urllib.parse import quote
 # 下面这份 DEFAULT_CONFIG 只是"config.json 不存在时自动生成的模板"。
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.0.6"
+VERSION = "1.0.7"
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 
 ALERT_OPS = ("<=", "<", "==", ">=", ">")
