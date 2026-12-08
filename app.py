@@ -112,14 +112,19 @@ HELP_TEXTS = {
     · 报警后继续监控，队列自己恢复就不用管；
     · 只报警，不模拟键鼠、不自动重排。
 
+【人数旁的 (-1) / (+1)】
+  名次变小代表前进，显示绿色 (-1)；
+  名次变大代表被插队，显示红色 (+1)。
+  也就是说：(-1) 代表前进，(+1) 代表被插队。
+
 【手动 标记】
   用「确定」提交手改人数后，人数旁会出现橙色「手动」。
   本次读数按你填的值参与提醒与间隔计算，下一轮 OCR 结果会覆盖它，
   标记随之消失。
 
 【下次检查倒计时】
-  距离下一轮截图识别的剩余时间。间隔由人数档位决定：
-  人多 15 分钟、其余档位默认 1 分钟（可在配置面板改）。
+  距离下一轮截图识别的剩余时间。间隔由当前所在区间决定，
+  可在「监控策略与提醒」里改成任意秒数/分钟数。
 """),
     "controls": (
         "中部控制区",
@@ -179,26 +184,28 @@ HELP_TEXTS = {
 """),
     "strategy": (
         "监控策略与提醒",
-        """【默认档（未达档位）】
-  名次还没到第一档时，按这里的秒数轮询（默认 900 秒 = 15 分钟）。
+        """【模式 A：节点触发（精准推送）】
+  勾选节点并填人数，人数正好等于该值时立刻推送，不受冷却限制：
+    节点 A（默认 == 10 人）、节点 B（默认 == 5 人）、节点 C（默认 == 1 人）。
+  节点 C 命中即推「到号」文案并停止监控。
+  勾选「附带动态信息」后，推送文案里的 {direction} {delta} 会被替换成
+  「前进 3 名」这类实际变动（{delta} 取绝对值）。
+  名次变小 = 前进（界面显示 -1），名次变大 = 被插队（界面显示 +1）。
 
-【第一档 / 第二档】
-  每档 = 比较符号 + 人数 + 轮询间隔 + 推送文案，四者绑在一起：
-    名次满足条件 -> 用这一档的间隔轮询，并推送这一档的文案。
-  例：[第一档 <= 10] 人，每 [180] 秒查一次，文案「排队位置：{count}」。
-  三档按「第三档 -> 第二档 -> 第一档」的顺序判断，越靠前的档位优先。
-  名次回升、条件不再成立时该档自动复位，下次再满足还会提醒。
-  人数填 0 或留空 = 关闭该档；开启的档位人数必须大于 1。
-
-【最终档（== 1）】
-  名次到 1 时直接推送到号文案并停止监控。
+【模式 B：区间轮询 + 推送冷却】
+  按人数分三个区间，各自有轮询间隔和推送冷却：
+    默认（> N 人）：间隔 N 秒
+    区间 1（M ~ N 人）：间隔 N 秒，冷却 N 秒
+    区间 2（2 ~ M-1 人）：间隔 N 秒，冷却 N 秒
+  人数一直在变时，受冷却限制不会把手机刷爆；
+  只有命中模式 A 的节点才会无视冷却立刻推送。
 
 【特殊重试】
   识别失败：截图/OCR 读不到数字时的重试间隔。
   卡死断线：识别到 0/0（疑似队列卡死）时的复查间隔。
 
 【间隔单位 / 确定】
-  右上角可切「秒 / 分钟」，改完点「确定」会立即保存，
+  上方可切「秒 / 分钟」，改完点「确定」立即保存，
   并让正在运行的监控马上重新检查、按新间隔重新倒数。
 """),
     "area": (
@@ -391,6 +398,7 @@ class App(ctk.CTk):
         self.vars = {}
         self.unit_var = ctk.StringVar(value="秒")
         self.unit_hints = []
+        self._unit_labels = []        # 所有「秒/分钟」后缀标签（单一注册表）
         self._sec_cache = {}          # 每个间隔字段的精确秒数（避免分钟取整导致往返漂移）
         self._unit_flag = "sec"
 
@@ -682,6 +690,15 @@ class App(ctk.CTk):
             count_row, text="", font=_font(11, "bold"), text_color=COLOR_AMBER,
         )
         self.manual_marker.pack(side="left", padx=(6, 0), pady=(12, 0))
+        self.delta_label = ctk.CTkLabel(
+            count_row, text="", font=_font(13, "bold"), text_color=COLOR_GREEN,
+        )
+        self.delta_label.pack(side="left", padx=(8, 0), pady=(6, 0))
+
+        ctk.CTkLabel(
+            middle, text="(-1) 代表前进，(+1) 代表被插队",
+            font=_font(9), text_color="#5C6478",
+        ).pack(anchor="center", pady=(2, 0))
 
         # 确定按钮在上、输入框在下，整体居中（在人数正下方）
         fix_row = ctk.CTkFrame(middle, fg_color="transparent")
@@ -734,14 +751,14 @@ class App(ctk.CTk):
         self.stop_btn.pack(side="left", padx=(12, 0))
 
         self.pick_btn = ctk.CTkButton(
-            bar, text="🔲  框选名次", width=120, height=44, corner_radius=12,
+            bar, text="🔲  框选队列", width=120, height=44, corner_radius=12,
             font=_font(13, "bold"), fg_color=COLOR_ACCENT, hover_color="#2563EB",
             text_color="#FFFFFF", command=lambda: self.pick_area("area"),
         )
         self.pick_btn.pack(side="left", padx=(12, 0))
 
         self.pick_btn2 = ctk.CTkButton(
-            bar, text="🔲  框选按钮", width=120, height=44, corner_radius=12,
+            bar, text="🔲  框选继续按钮", width=150, height=44, corner_radius=12,
             font=_font(13, "bold"), fg_color=COLOR_CARD_2, hover_color="#2A3242",
             text_color=COLOR_TEXT, border_width=1, border_color=COLOR_BORDER,
             command=lambda: self.pick_area("continue"),
@@ -782,7 +799,8 @@ class App(ctk.CTk):
         return entry
 
     INTERVAL_KEYS = ("interval_default", "interval_stage1", "interval_stage2",
-                     "interval_stage3", "interval_retry", "queue_dead_recheck")
+                     "interval_retry", "queue_dead_recheck",
+                     "cooldown_zone1", "cooldown_zone2")
 
     def _build_config(self):
         wrap = ctk.CTkFrame(self, fg_color="transparent")
@@ -861,6 +879,12 @@ class App(ctk.CTk):
         )
         self.content_box.pack(side="left", fill="x", expand=True)
 
+        ctk.CTkLabel(
+            area_card,
+            text="可用变量：{count} (人数)   {delta} (变动)   {direction} (前进/后退)",
+            font=_font(10), text_color="#5C6478",
+        ).pack(anchor="w", padx=110, pady=(0, 6))
+
         ctk.CTkFrame(area_card, fg_color=COLOR_BORDER, height=1).pack(
             fill="x", padx=14, pady=8)
 
@@ -894,11 +918,16 @@ class App(ctk.CTk):
                      font=_font(12), text_color=COLOR_MUTED).pack(side="left")
         ctk.CTkSegmentedButton(
             unit_row, values=["秒", "分钟"], variable=self.unit_var,
-            command=self._on_unit_change, height=28, corner_radius=8,
+            height=28, corner_radius=8,
             font=_font(11), selected_color=COLOR_ACCENT,
             selected_hover_color="#2563EB", unselected_color=COLOR_CARD_2,
             unselected_hover_color="#2A3242", text_color=COLOR_TEXT,
         ).pack(side="left")
+        # 统一由变量监听触发：无论鼠标点击还是代码 set，都会走同一套换算
+        try:
+            self.unit_var.trace_add("write", self._on_unit_var_changed)
+        except Exception:
+            pass
         ctk.CTkButton(
             unit_row, text="确定", width=56, height=28, corner_radius=8,
             font=_font(12, "bold"), fg_color=COLOR_ACCENT, hover_color="#2563EB",
@@ -943,78 +972,174 @@ class App(ctk.CTk):
                 button_hover_color="#2563EB", dropdown_fg_color=COLOR_CARD_2,
             ).pack(side="left", padx=(0, 4))
 
-        # 默认档
-        r0 = ctk.CTkFrame(strat, fg_color="transparent")
-        r0.pack(fill="x", padx=14, pady=3)
-        ctk.CTkLabel(r0, text="默认（未达档位）", width=110, anchor="w",
-                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
-        ctk.CTkLabel(r0, text="每", font=_font(11),
-                     text_color=COLOR_MUTED).pack(side="left")
-        interval_entry(r0, "interval_default")
-        unit_hint(r0, "秒查一次")
+        # 节点（模式 A）
+        self.node_vars = []
+        for i, (label, key) in enumerate((("节点 A", "alert_threshold_1"),
+                                          ("节点 B", "alert_threshold_2"),
+                                          ("节点 C（到号）", "alert_threshold_3")), 1):
+            row = ctk.CTkFrame(strat, fg_color="transparent")
+            row.pack(fill="x", padx=14, pady=2)
+            var = ctk.BooleanVar(value=True)
+            self.node_vars.append(var)
+            ctk.CTkCheckBox(
+                row, text="", variable=var, width=22, checkbox_width=18,
+                checkbox_height=18, corner_radius=4, border_width=2,
+                fg_color=COLOR_ACCENT, hover_color="#2563EB",
+            ).pack(side="left")
+            ctk.CTkLabel(row, text=label, width=88, anchor="w",
+                         font=_font(11), text_color=COLOR_MUTED).pack(side="left")
+            ctk.CTkLabel(row, text="==", font=_font(12, "bold"),
+                         text_color=COLOR_MUTED).pack(side="left")
+            var2 = ctk.StringVar()
+            ctk.CTkEntry(row, textvariable=var2, width=58, height=28,
+                         corner_radius=8, fg_color=COLOR_CARD_2,
+                         border_color=COLOR_BORDER, border_width=1,
+                         font=_font(12)).pack(side="left", padx=(4, 4))
+            self.vars[key] = var2
+            ctk.CTkLabel(row, text="人时立刻推送（不受冷却限制）",
+                         font=_font(10), text_color="#5C6478").pack(side="left")
 
-        # 第一档
-        self.op1_var = ctk.StringVar(value="<=")
-        r1 = ctk.CTkFrame(strat, fg_color="transparent")
-        r1.pack(fill="x", padx=14, pady=3)
-        ctk.CTkLabel(r1, text="第一档", width=110, anchor="w",
-                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
-        op_menu(r1, self.op1_var)
-        interval_entry(r1, "alert_threshold_1", width=58)
-        ctk.CTkLabel(r1, text="人：每", font=_font(11),
-                     text_color=COLOR_MUTED).pack(side="left")
-        interval_entry(r1, "interval_stage1")
-        unit_hint(r1, "秒，文案")
-        text_entry(r1, "notify_content_t1")
+        self.dyn_var = ctk.BooleanVar(value=True)
+        dyn_row = ctk.CTkFrame(strat, fg_color="transparent")
+        dyn_row.pack(fill="x", padx=14, pady=(2, 4))
+        ctk.CTkCheckBox(
+            dyn_row, text="推送时附带排队动态（{direction} {delta} 名）",
+            variable=self.dyn_var, font=_font(11), checkbox_width=18,
+            checkbox_height=18, corner_radius=4, border_width=2,
+            fg_color=COLOR_ACCENT, hover_color="#2563EB",
+            text_color=COLOR_MUTED,
+        ).pack(side="left")
 
-        # 第二档
-        self.op2_var = ctk.StringVar(value="<=")
-        r2 = ctk.CTkFrame(strat, fg_color="transparent")
-        r2.pack(fill="x", padx=14, pady=3)
-        ctk.CTkLabel(r2, text="第二档", width=110, anchor="w",
-                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
-        op_menu(r2, self.op2_var)
-        interval_entry(r2, "alert_threshold_2", width=58)
-        ctk.CTkLabel(r2, text="人：每", font=_font(11),
-                     text_color=COLOR_MUTED).pack(side="left")
-        interval_entry(r2, "interval_stage2")
-        unit_hint(r2, "秒，文案")
-        text_entry(r2, "notify_content_t2")
+        ctk.CTkFrame(strat, fg_color=COLOR_BORDER, height=1).pack(
+            fill="x", padx=14, pady=6)
 
-        # 第三档
-        self.op3_var = ctk.StringVar(value="<=")
-        r3 = ctk.CTkFrame(strat, fg_color="transparent")
-        r3.pack(fill="x", padx=14, pady=3)
-        ctk.CTkLabel(r3, text="第三档", width=110, anchor="w",
-                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
-        op_menu(r3, self.op3_var)
-        interval_entry(r3, "alert_threshold_3", width=58)
-        ctk.CTkLabel(r3, text="人：每", font=_font(11),
-                     text_color=COLOR_MUTED).pack(side="left")
-        interval_entry(r3, "interval_stage3")
-        unit_hint(r3, "秒，文案")
-        text_entry(r3, "notify_content_t3")
+        # ---- 区间 / 冷却：三列网格（区间范围 | 检查间隔 | 推送冷却）----
+        grid = ctk.CTkFrame(strat, fg_color="transparent")
+        grid.pack(fill="x", padx=14, pady=(2, 2))
+        for col, weight in ((0, 0), (1, 1), (2, 1)):
+            grid.grid_columnconfigure(col, weight=weight)
 
-        # 最终档
-        r3 = ctk.CTkFrame(strat, fg_color="transparent")
-        r3.pack(fill="x", padx=14, pady=3)
-        ctk.CTkLabel(r3, text="最终档（== 1）", width=110, anchor="w",
-                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
-        ctk.CTkLabel(r3, text="停止监控，文案", font=_font(11),
-                     text_color=COLOR_MUTED).pack(side="left")
-        text_entry(r3, "notify_content_1")
+        # 区间 1 的下限现在是派生值（= 区间 2 上限 + 1），
+        # 但仍保留一个隐式变量，方便保存时写进 config 兼容旧逻辑。
+        self.vars.setdefault("zone_boundary_m", ctk.StringVar())
 
-        # 特殊重试
-        r4 = ctk.CTkFrame(strat, fg_color="transparent")
-        r4.pack(fill="x", padx=14, pady=(3, 10))
-        ctk.CTkLabel(r4, text="特殊重试", width=110, anchor="w",
-                     font=_font(11), text_color=COLOR_MUTED).pack(side="left")
-        ctk.CTkLabel(r4, text="识别失败", font=_font(11),
-                     text_color=COLOR_MUTED).pack(side="left")
-        interval_entry(r4, "interval_retry", width=58)
-        unit_hint(r4, "秒，卡死断线")
-        interval_entry(r4, "queue_dead_recheck", width=58)
-        unit_hint(r4, "秒")
+        def glabel(parent, text, row, col, bold=False, muted=True):
+            lbl = ctk.CTkLabel(
+                parent, text=text,
+                font=_font(11, "bold") if bold else _font(11),
+                text_color=COLOR_MUTED if muted else COLOR_TEXT,
+                anchor="w",
+            )
+            lbl.grid(row=row, column=col, sticky="w", padx=(0, 8), pady=3)
+            return lbl
+
+        def gnum(parent, key, row, col, width=58):
+            # 同一字段可能出现多次（如“大于 N”和“区间 1 上限”），
+            # 必须共用同一个 StringVar，否则其中一个永远是空的。
+            var = self.vars.get(key)
+            if var is None:
+                var = ctk.StringVar()
+                self.vars[key] = var
+            entry = ctk.CTkEntry(parent, textvariable=var, width=width, height=28,
+                                 corner_radius=8, fg_color=COLOR_CARD_2,
+                                 border_color=COLOR_BORDER, border_width=1,
+                                 font=_font(12))
+            entry.grid(row=row, column=col, sticky="w", padx=(0, 2), pady=3)
+            return entry
+
+        def gunit(parent, row, col):
+            lbl = ctk.CTkLabel(parent, text="秒", width=34, anchor="w",
+                               font=_font(11), text_color=COLOR_MUTED)
+            lbl.grid(row=row, column=col, sticky="w", padx=(0, 8), pady=3)
+            self._unit_labels.append(lbl)
+            return lbl
+
+        def inline(parent, text, row, col, colspan=1):
+            lbl = ctk.CTkLabel(parent, text=text, font=_font(11),
+                               text_color=COLOR_MUTED, anchor="w")
+            lbl.grid(row=row, column=col, columnspan=colspan,
+                     sticky="w", padx=(0, 6), pady=3)
+            return lbl
+
+        # 表头
+        glabel(grid, "区间范围", 0, 0, bold=True)
+        glabel(grid, "检查间隔", 0, 1, bold=True)
+        glabel(grid, "推送冷却", 0, 2, bold=True)
+
+        # 行 1：默认区间
+        r = 1
+        box = ctk.CTkFrame(grid, fg_color="transparent")
+        box.grid(row=r, column=0, sticky="w")
+        inline(box, "默认区间 大于", 0, 0)
+        gnum(box, "zone_boundary_n", 0, 1, 46)
+        inline(box, "人", 0, 2)
+        box2 = ctk.CTkFrame(grid, fg_color="transparent")
+        box2.grid(row=r, column=1, sticky="w")
+        inline(box2, "间隔", 0, 0)
+        gnum(box2, "interval_default", 0, 1)
+        gunit(box2, 0, 2)
+        inline(grid, "无推送", r, 2)
+
+        # 行 2：区间 1（下限由区间 2 上限自动派生）
+        r = 2
+        box = ctk.CTkFrame(grid, fg_color="transparent")
+        box.grid(row=r, column=0, sticky="w")
+        inline(box, "区间 1", 0, 0)
+        gnum(box, "zone1_low", 0, 1, 46)
+        inline(box, "~", 0, 2)
+        gnum(box, "zone_boundary_n", 0, 3, 46)
+        inline(box, "人", 0, 4)
+        box2 = ctk.CTkFrame(grid, fg_color="transparent")
+        box2.grid(row=r, column=1, sticky="w")
+        inline(box2, "间隔", 0, 0)
+        gnum(box2, "interval_stage1", 0, 1)
+        gunit(box2, 0, 2)
+        box3 = ctk.CTkFrame(grid, fg_color="transparent")
+        box3.grid(row=r, column=2, sticky="w")
+        inline(box3, "推送冷却", 0, 0)
+        gnum(box3, "cooldown_zone1", 0, 1)
+        gunit(box3, 0, 2)
+
+        # 行 3：区间 2（上限可编辑，下限固定 2）
+        r = 3
+        box = ctk.CTkFrame(grid, fg_color="transparent")
+        box.grid(row=r, column=0, sticky="w")
+        inline(box, "区间 2", 0, 0)
+        gnum(box, "zone2_low", 0, 1, 46)
+        inline(box, "~", 0, 2)
+        gnum(box, "zone2_upper", 0, 3, 46)
+        inline(box, "人", 0, 4)
+        box2 = ctk.CTkFrame(grid, fg_color="transparent")
+        box2.grid(row=r, column=1, sticky="w")
+        inline(box2, "间隔", 0, 0)
+        gnum(box2, "interval_stage2", 0, 1)
+        gunit(box2, 0, 2)
+        box3 = ctk.CTkFrame(grid, fg_color="transparent")
+        box3.grid(row=r, column=2, sticky="w")
+        inline(box3, "推送冷却", 0, 0)
+        gnum(box3, "cooldown_zone2", 0, 1)
+        gunit(box3, 0, 2)
+
+        # 行 4：最终档（固定 1 人，不可编辑）
+        r = 4
+        inline(grid, "最终档  等于 1 人", r, 0)
+        inline(grid, "立刻推送并停止", r, 1, colspan=2)
+
+        # 行 4.5：进服检测说明
+        r = 5
+        inline(grid, "进服检测：读到「继续」按钮时，立刻推送并停止。", r, 0,
+               colspan=3)
+
+        # 行 6：特殊
+        r = 6
+        box = ctk.CTkFrame(grid, fg_color="transparent")
+        box.grid(row=r, column=0, columnspan=3, sticky="w")
+        inline(box, "特殊：识别失败间隔", 0, 0)
+        gnum(box, "interval_retry", 0, 1)
+        gunit(box, 0, 2)
+        inline(box, "，读到0/0复查间隔", 0, 3)
+        gnum(box, "queue_dead_recheck", 0, 4)
+        gunit(box, 0, 5)
 
         # ---- 第三行：其余关键节点文案 ----
         node_card = self._section(wrap, "📝 其他节点文案（支持 {count}）",
@@ -1063,6 +1188,16 @@ class App(ctk.CTk):
         return unit_text_to_sec(text, "min" if self._unit_is_minute() else "sec",
                                 key=key, label=self._FIELD_LABELS.get(key, key))
 
+    def _on_unit_var_changed(self, *_args):
+        """unit_var 变化回调（点击 / 代码设置都会触发）。"""
+        if getattr(self, "_unit_switching", False):
+            return
+        try:
+            self._unit_switching = True
+            self._on_unit_change(self.unit_var.get())
+        finally:
+            self._unit_switching = False
+
     def _on_unit_change(self, _value=None):
         """切换单位：数值与标签一起换算，config.json 里仍存秒。"""
         new_unit = "min" if self._unit_is_minute() else "sec"
@@ -1089,13 +1224,16 @@ class App(ctk.CTk):
 
             if self._sec_cache.get(key) is not None:
                 self.vars[key].set(sec_to_unit_text(self._sec_cache[key], new_unit))
+        suffix = "分钟" if new_unit == "min" else "秒"
+        for lbl in getattr(self, "_unit_labels", []):
+            try:
+                lbl.configure(text=suffix)
+            except Exception:
+                pass
+        # 兼容旧的 unit_hints（若还存在）
         for hint in self.unit_hints:
             try:
-                current = str(hint.cget("text"))
-                if new_unit == "min":
-                    hint.configure(text=current.replace("秒", "分钟"))
-                else:
-                    hint.configure(text=current.replace("分钟", "秒"))
+                hint.configure(text=suffix)
             except Exception:
                 pass
         self._unit_flag = new_unit
@@ -1166,7 +1304,16 @@ class App(ctk.CTk):
             self.op3_var.set(core.normalize_op(cfg.get("alert_op_3")))
         except Exception:
             pass
+        try:
+            for idx, var in enumerate(getattr(self, "node_vars", [])):
+                var.set(bool(cfg.get("node_enable_%d" % (idx + 1), True)))
+            if hasattr(self, "dyn_var"):
+                self.dyn_var.set(bool(cfg.get("node_attach_dynamics", True)))
+        except Exception:
+            pass
         for key in ("alert_threshold_1", "alert_threshold_2", "alert_threshold_3",
+                    "zone_boundary_n", "zone_boundary_m", "zone2_upper",
+                    "zone1_low", "zone2_low",
                     "notify_title_1", "notify_content_1",
                     "notify_title_ingame", "notify_content_ingame",
                     "notify_title_dead", "notify_content_dead",
@@ -1174,7 +1321,10 @@ class App(ctk.CTk):
                     "notify_title_t2", "notify_content_t2"):
             if key in self.vars:
                 value = cfg.get(key, "")
-                self.vars[key].set("" if value is None else str(value))
+                text = "" if value is None else str(value)
+                if key in ("zone_boundary_n", "zone_boundary_m") and text in ("", "0"):
+                    text = "10" if key == "zone_boundary_n" else "5"
+                self.vars[key].set(text)
         self.relative_var.set(bool(cfg.get("relative_area")))
         self.content_box.delete("1.0", "end")
         self.content_box.insert("1.0", str(cfg.get("notify_content", "")))
@@ -1267,44 +1417,59 @@ class App(ctk.CTk):
                 raise ValueError("%s 不能是负数" % label)
             return value
 
-        op1 = str(self.op1_var.get()).strip() or "<="
-        op2 = str(self.op2_var.get()).strip() or "<="
-        op3 = str(self.op3_var.get()).strip() or "<="
-        if op1 not in core.ALERT_OPS:
-            raise ValueError("第一档比较符号不合法：%r（可选 %s）"
-                             % (op1, " ".join(core.ALERT_OPS)))
-        if op2 not in core.ALERT_OPS:
-            raise ValueError("第二档比较符号不合法：%r（可选 %s）"
-                             % (op2, " ".join(core.ALERT_OPS)))
-        if op3 not in core.ALERT_OPS:
-            raise ValueError("第三档比较符号不合法：%r（可选 %s）"
-                             % (op3, " ".join(core.ALERT_OPS)))
-        cfg["alert_op_1"] = op1
-        cfg["alert_op_2"] = op2
-        cfg["alert_op_3"] = op3
-
-        t1 = threshold("alert_threshold_1", "第一档提醒人数")
-        t2 = threshold("alert_threshold_2", "第二档提醒人数")
-        t3 = threshold("alert_threshold_3", "第三档提醒人数")
-        for label, value in (("第一档", t1), ("第二档", t2), ("第三档", t3)):
+        t1 = threshold("alert_threshold_1", "节点 A 人数")
+        t2 = threshold("alert_threshold_2", "节点 B 人数")
+        t3 = threshold("alert_threshold_3", "节点 C 人数")
+        for label, value in (("节点 A", t1), ("节点 B", t2)):
             if value and value <= 1:
-                raise ValueError("%s提醒人数必须大于 1（填 0 可关闭该档）" % label)
-        # 只有启用中的档位都用「越来越靠前」的符号时，才要求阈值递减；
-        # 用 == / >= / > 时由玩家自行决定先后，不再强制大小。
-        tiers = [(name, op, val) for name, op, val
-                 in (("第一档", op1, t1), ("第二档", op2, t2), ("第三档", op3, t3))
-                 if val]
-        descending = all(op in ("<=", "<") for _n, op, _v in tiers)
-        if descending:
-            for (n1, _o1, v1), (n2, _o2, v2) in zip(tiers, tiers[1:]):
-                if v1 <= v2:
-                    raise ValueError(
-                        "%s阈值应大于%s（当前 %d 与 %d）。\n"
-                        "如果本就想各自独立判断，请把其中一个符号改成 == / >= / >。"
-                        % (n1, n2, v1, v2))
+                raise ValueError("%s 人数必须大于 1（填 0 可关闭该节点）" % label)
+        if t3 < 0:
+            raise ValueError("节点 C 人数不能为负")
         cfg["alert_threshold_1"] = t1
         cfg["alert_threshold_2"] = t2
         cfg["alert_threshold_3"] = t3
+
+        for idx, var in enumerate(self.node_vars):
+            cfg["node_enable_%d" % (idx + 1)] = bool(var.get())
+        cfg["node_attach_dynamics"] = bool(self.dyn_var.get())
+
+        n = threshold("zone_boundary_n", "区间上界 N")
+        m = threshold("zone_boundary_m", "区间下界 M")
+        # 四个边界都可编辑；非法/颠倒时自动纠正
+        upper2 = threshold("zone2_upper", "区间 2 上限")
+        low1 = threshold("zone1_low", "区间 1 下限")
+        low2 = threshold("zone2_low", "区间 2 下限")
+
+        if upper2 < 2:
+            upper2 = 4
+        if low2 < 2:
+            low2 = 2
+        if low1 < 2:
+            low1 = max(3, upper2 + 1)
+        if n < 2:
+            n = low1 if low1 > low2 else 10
+        if upper2 >= n:
+            upper2 = max(2, n - 1)
+        if low1 > n:
+            low1 = max(2, n)
+        if low1 <= upper2:
+            low1 = min(n, upper2 + 1)
+        if low2 > upper2:
+            low2 = max(2, upper2)
+        # 上界必须大于区间 1 下限，不够就自动抬高，不报错
+        if n <= low1:
+            n = low1 + 1
+        m = low1
+        self.vars["zone2_upper"].set(str(upper2))
+        self.vars["zone1_low"].set(str(low1))
+        self.vars["zone2_low"].set(str(low2))
+        self.vars["zone_boundary_n"].set(str(n))
+        self.vars["zone_boundary_m"].set(str(m))
+        cfg["zone2_upper"] = upper2
+        cfg["zone1_low"] = low1
+        cfg["zone2_low"] = low2
+        cfg["zone_boundary_n"] = n
+        cfg["zone_boundary_m"] = m
 
         # 关键节点文案（支持 {count}）
         for key in ("notify_title_1", "notify_content_1",
@@ -1487,6 +1652,18 @@ class App(ctk.CTk):
                 )
             self.next_at = payload.get("next_at")
             self.countdown_label.configure(text_color=COLOR_TEXT)
+        elif kind == "dynamics":
+            delta = payload.get("delta") or 0
+            try:
+                if delta == 0:
+                    self.delta_label.configure(text="")
+                else:
+                    # 负数 = 名次变小 = 前进（绿色）；正数 = 被插队（红色）
+                    color = COLOR_GREEN if delta < 0 else COLOR_RED
+                    self.delta_label.configure(text="(%+d)" % delta,
+                                               text_color=color)
+            except Exception:
+                pass
         elif kind == "picked":
             which, coords = payload
             self._apply_picked(which, coords)
@@ -1505,6 +1682,7 @@ class App(ctk.CTk):
                 self.count_label.configure(text="--", text_color=COLOR_MUTED)
                 try:
                     self.manual_marker.configure(text="")
+                    self.delta_label.configure(text="")
                 except Exception:
                     pass
                 try:

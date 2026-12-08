@@ -47,10 +47,22 @@ from urllib.parse import quote
 # 下面这份 DEFAULT_CONFIG 只是"config.json 不存在时自动生成的模板"。
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 
 ALERT_OPS = ("<=", "<", "==", ">=", ">")
+
+
+def _boundary(primary, legacy, fallback):
+    """区间边界：优先新字段，其次旧阈值，最后默认值；并保证 >= 2。"""
+    for value in (primary, legacy, fallback):
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number >= 2:
+            return number
+    return fallback
 
 
 def normalize_op(op, default="<="):
@@ -102,7 +114,7 @@ class Config(object):
     alert_op_3: str = "<="            # 第三档比较符号
     alert_threshold_1: int = 10       # 第一档提醒人数（0 = 关闭该档）
     alert_threshold_2: int = 5        # 第二档提醒人数（0 = 关闭该档）
-    alert_threshold_3: int = 2        # 第三档提醒人数（0 = 关闭该档）
+    alert_threshold_3: int = 1        # 第三节点：==1 到号提醒
     notify_title: str = "战术小队 · 排队提醒"
     notify_content: str = "当前排队位置：{count}，请及时确认！"
     notify_title_t1: str = "战术小队 · 排队提醒"
@@ -125,6 +137,17 @@ class Config(object):
     interval_stage1: int = 180       # 第一档（如 <= 10 人）时的间隔
     interval_stage2: int = 60        # 第二档（如 <= 5 人）时的间隔
     interval_stage3: int = 30        # 第三档（如 <= 2 人）时的间隔
+    node_enable_1: bool = True
+    node_enable_2: bool = True
+    node_enable_3: bool = True
+    node_attach_dynamics: bool = True
+    zone_boundary_n: int = 10
+    zone_boundary_m: int = 5
+    zone2_upper: int = 4
+    zone1_low: int = 5
+    zone2_low: int = 2
+    cooldown_zone1: int = 300
+    cooldown_zone2: int = 120
     interval_retry: int = 60
     http_timeout: int = 10
     log_file: str = "squad_queue.log"
@@ -173,6 +196,17 @@ class Config(object):
             "interval_stage1": self.interval_stage1,
             "interval_stage2": self.interval_stage2,
             "interval_stage3": self.interval_stage3,
+            "node_enable_1": self.node_enable_1,
+            "node_enable_2": self.node_enable_2,
+            "node_enable_3": self.node_enable_3,
+            "node_attach_dynamics": self.node_attach_dynamics,
+            "zone_boundary_n": self.zone_boundary_n,
+            "zone_boundary_m": self.zone_boundary_m,
+            "zone2_upper": self.zone2_upper,
+            "zone1_low": self.zone1_low,
+            "zone2_low": self.zone2_low,
+            "cooldown_zone1": self.cooldown_zone1,
+            "cooldown_zone2": self.cooldown_zone2,
             "interval_retry": self.interval_retry,
             "http_timeout": self.http_timeout,
             "log_file": self.log_file,
@@ -207,7 +241,7 @@ class Config(object):
             alert_op_3=normalize_op(data.get("alert_op_3")),
             alert_threshold_1=_as_int(data.get("alert_threshold_1"), 10, 0),
             alert_threshold_2=_as_int(data.get("alert_threshold_2"), 5, 0),
-            alert_threshold_3=_as_int(data.get("alert_threshold_3"), 2, 0),
+            alert_threshold_3=_as_int(data.get("alert_threshold_3"), 1, 0),
             notify_title=(str(data.get("notify_title") or "").strip()
                           or base.notify_title),
             notify_content=(str(data.get("notify_content") or "").strip()
@@ -259,6 +293,25 @@ class Config(object):
                 data.get("interval_stage2"),
                 _as_int(data.get("interval_few"), 60, 1), 1),
             interval_stage3=_as_int(data.get("interval_stage3"), 30, 1),
+            node_enable_1=_as_bool(data.get("node_enable_1"), True),
+            node_enable_2=_as_bool(data.get("node_enable_2"), True),
+            node_enable_3=_as_bool(data.get("node_enable_3"), True),
+            node_attach_dynamics=_as_bool(data.get("node_attach_dynamics"), True),
+            zone_boundary_n=_boundary(
+                data.get("zone_boundary_n"), data.get("alert_threshold_1"), 10),
+            zone_boundary_m=_boundary(
+                data.get("zone_boundary_m"), data.get("alert_threshold_2"), 5),
+            # 区间 2 上限；老配置没有这个键时按旧语义（区间1下限）换算
+            zone2_upper=_as_int(
+                data.get("zone2_upper"),
+                max(2, _boundary(data.get("zone_boundary_m"),
+                                 data.get("alert_threshold_2"), 5) - 1), 2),
+            zone1_low=_as_int(
+                data.get("zone1_low"),
+                max(3, _as_int(data.get("zone2_upper"), 4, 2) + 1), 2),
+            zone2_low=_as_int(data.get("zone2_low"), 2, 2),
+            cooldown_zone1=_as_int(data.get("cooldown_zone1"), 300, 0),
+            cooldown_zone2=_as_int(data.get("cooldown_zone2"), 120, 0),
             interval_retry=_as_int(data.get("interval_retry"), 60, 1),
             http_timeout=_as_int(data.get("http_timeout"), 10, 1),
             log_file=str(data.get("log_file") or "squad_queue.log"),
@@ -313,6 +366,17 @@ INTERVAL_DEFAULT = DEFAULT_CONFIG["interval_default"]
 INTERVAL_STAGE1 = DEFAULT_CONFIG["interval_stage1"]
 INTERVAL_STAGE2 = DEFAULT_CONFIG["interval_stage2"]
 INTERVAL_STAGE3 = DEFAULT_CONFIG["interval_stage3"]
+NODE_ENABLE_1 = DEFAULT_CONFIG["node_enable_1"]
+NODE_ENABLE_2 = DEFAULT_CONFIG["node_enable_2"]
+NODE_ENABLE_3 = DEFAULT_CONFIG["node_enable_3"]
+NODE_ATTACH_DYNAMICS = DEFAULT_CONFIG["node_attach_dynamics"]
+ZONE_BOUNDARY_N = DEFAULT_CONFIG["zone_boundary_n"]
+ZONE_BOUNDARY_M = DEFAULT_CONFIG["zone_boundary_m"]
+ZONE2_UPPER = DEFAULT_CONFIG["zone2_upper"]
+ZONE1_LOW = DEFAULT_CONFIG["zone1_low"]
+ZONE2_LOW = DEFAULT_CONFIG["zone2_low"]
+COOLDOWN_ZONE1 = DEFAULT_CONFIG["cooldown_zone1"]
+COOLDOWN_ZONE2 = DEFAULT_CONFIG["cooldown_zone2"]
 INTERVAL_RETRY = DEFAULT_CONFIG["interval_retry"]
 HTTP_TIMEOUT = DEFAULT_CONFIG["http_timeout"]
 LOG_FILE = DEFAULT_CONFIG["log_file"]
@@ -426,6 +490,10 @@ def apply_config(cfg):
     global AREA, CONTINUE_BTN_AREA, RELATIVE_AREA
     global INTERVAL_DEFAULT, INTERVAL_STAGE1, INTERVAL_STAGE2, INTERVAL_STAGE3
     global INTERVAL_RETRY
+    global NODE_ENABLE_1, NODE_ENABLE_2, NODE_ENABLE_3, NODE_ATTACH_DYNAMICS
+    global ZONE_BOUNDARY_N, ZONE_BOUNDARY_M, ZONE2_UPPER
+    global ZONE1_LOW, ZONE2_LOW
+    global COOLDOWN_ZONE1, COOLDOWN_ZONE2
     global HTTP_TIMEOUT, LOG_FILE, LOG_PATH, SAVE_FAIL_IMAGE
     global INGAME_MIN_INLIERS, INGAME_CHECK_ON_NONE_ONLY
     global QUEUE_BASELINE_MIN_INLIERS, QUEUE_NONE_STREAK, NONE_INGAME_STREAK
@@ -468,6 +536,17 @@ def apply_config(cfg):
     INTERVAL_STAGE2 = c.interval_stage2
     INTERVAL_STAGE3 = c.interval_stage3
     INTERVAL_RETRY = c.interval_retry
+    NODE_ENABLE_1 = c.node_enable_1
+    NODE_ENABLE_2 = c.node_enable_2
+    NODE_ENABLE_3 = c.node_enable_3
+    NODE_ATTACH_DYNAMICS = c.node_attach_dynamics
+    ZONE_BOUNDARY_N = c.zone_boundary_n
+    ZONE_BOUNDARY_M = c.zone_boundary_m
+    ZONE2_UPPER = c.zone2_upper
+    ZONE1_LOW = c.zone1_low
+    ZONE2_LOW = c.zone2_low
+    COOLDOWN_ZONE1 = c.cooldown_zone1
+    COOLDOWN_ZONE2 = c.cooldown_zone2
 
     HTTP_TIMEOUT = c.http_timeout
     LOG_FILE = c.log_file
@@ -521,6 +600,17 @@ def current_config():
         "interval_stage1": INTERVAL_STAGE1,
         "interval_stage2": INTERVAL_STAGE2,
         "interval_stage3": INTERVAL_STAGE3,
+        "node_enable_1": NODE_ENABLE_1,
+        "node_enable_2": NODE_ENABLE_2,
+        "node_enable_3": NODE_ENABLE_3,
+        "node_attach_dynamics": NODE_ATTACH_DYNAMICS,
+        "zone_boundary_n": ZONE_BOUNDARY_N,
+        "zone_boundary_m": ZONE_BOUNDARY_M,
+        "zone2_upper": ZONE2_UPPER,
+        "zone1_low": ZONE1_LOW,
+        "zone2_low": ZONE2_LOW,
+        "cooldown_zone1": COOLDOWN_ZONE1,
+        "cooldown_zone2": COOLDOWN_ZONE2,
         "interval_retry": INTERVAL_RETRY,
         "http_timeout": HTTP_TIMEOUT,
         "log_file": LOG_FILE,
@@ -850,11 +940,46 @@ def extract_number(text):
     return None
 
 
+STAGE_ZONE1 = "zone1"
+STAGE_ZONE2 = "zone2"
 STAGE_DEFAULT = "default"
 STAGE_ONE = "stage1"
 STAGE_TWO = "stage2"
 STAGE_THREE = "stage3"
 STAGE_FINAL = "final"
+
+
+def zone_for_count(count, cfg=None):
+    """区间轮询：返回 (zone, interval)，区间按 zone_boundary_n / m 划分。
+
+    count > N            -> default（默认间隔）
+    M <= count <= N      -> zone1（区间 1）
+    2 <= count < M       -> zone2（区间 2）
+    """
+    c = cfg or active_config()
+    if count is None:
+        return "retry", c.interval_retry
+    if count == 1:
+        return STAGE_FINAL, c.interval_stage2
+    n = int(c.zone_boundary_n or 0)
+    upper2 = int(c.zone2_upper or 0)
+    low1 = int(c.zone1_low or 0)
+    low2 = int(c.zone2_low or 2)
+    if upper2 < 2:
+        upper2 = max(2, int(c.zone_boundary_m or 5) - 1)
+    if low1 < 2:
+        low1 = max(3, upper2 + 1)
+    if low2 < 2:
+        low2 = 2
+
+    if n and count > n:
+        return STAGE_DEFAULT, c.interval_default
+    if count >= low1:
+        return STAGE_ZONE1, c.interval_stage1
+    if count >= low2:
+        return STAGE_ZONE2, c.interval_stage2
+    return STAGE_DEFAULT, c.interval_default
+    return STAGE_DEFAULT, c.interval_default
 
 
 def resolve_stage(count, cfg=None):
@@ -1068,11 +1193,21 @@ def send_custom(title, content, cfg=None):
     return True
 
 
-def render_text(title_template, content_template, count):
-    """把任意一对模板里的 {count} 换成人数。"""
+def render_text(title_template, content_template, count,
+                delta=None, direction=""):
+    """替换模板变量：{count} 人数、{delta} 变动绝对值、{direction} 前进/后退。"""
     shown = "--" if count is None else str(count)
-    return (str(title_template or "").replace("{count}", shown),
-            str(content_template or "").replace("{count}", shown))
+    delta_text = str(abs(int(delta))) if delta else "0"
+    direction_text = direction or ("持平" if delta == 0 else "")
+
+    def _fill(text):
+        out = str(text or "")
+        out = out.replace("{count}", shown)
+        out = out.replace("{delta}", delta_text)
+        out = out.replace("{direction}", direction_text)
+        return out
+
+    return _fill(title_template), _fill(content_template)
 
 
 def render_notify_template(count, cfg=None):
@@ -1666,26 +1801,25 @@ class Monitor(object):
         log("推送方式：%s" % (cfg.notify_method,))
         log("=" * 60)
 
-        tier1 = int(cfg.alert_threshold_1 or 0)
-        tier2 = int(cfg.alert_threshold_2 or 0)
-        tier3 = int(cfg.alert_threshold_3 or 0)
-        op1 = normalize_op(cfg.alert_op_1)
-        op2 = normalize_op(cfg.alert_op_2)
-        op3 = normalize_op(cfg.alert_op_3)
-        alerted_1 = False       # 第一档（默认 <=10）提醒过没有
-        alerted_2 = False       # 第二档（默认 <=5）提醒过没有
-        alerted_3 = False       # 第三档（默认 <=2）提醒过没有
-        parts = []
-        if tier1:
-            parts.append("第一档 %s %d" % (op1, tier1))
-        if tier2:
-            parts.append("第二档 %s %d" % (op2, tier2))
-        if tier3:
-            parts.append("第三档 %s %d" % (op3, tier3))
-        if parts:
-            log("提醒条件：" + "；".join(parts) + "（到 1 号位仍会提醒）")
-        else:
-            log("提醒条件：三档都已关闭（只有到 1 号位会提醒）")
+        # 节点（模式 A）：== 指定人数时精准推送
+        node_values = (int(cfg.alert_threshold_1 or 0),
+                       int(cfg.alert_threshold_2 or 0),
+                       int(cfg.alert_threshold_3 or 1))
+        node_enabled = (bool(cfg.node_enable_1), bool(cfg.node_enable_2),
+                        bool(cfg.node_enable_3))
+        node_alerted = [False, False, False]
+        prev_count = None        # 上一轮人数，用于计算前进/后退
+        zone_last_push = {}      # 每个区间的上次推送时间（冷却用）
+
+        active_nodes = [v for v, en in zip(node_values, node_enabled) if en and v]
+        log("节点触发：%s"
+            % ("、".join("== %d 人" % v for v in active_nodes) or "全部关闭"))
+        log("区间轮询：> %d 人 %s；%d~%d 人 %s（冷却 %s）；2~%d 人 %s（冷却 %s）"
+            % (int(cfg.zone_boundary_n), fmt_interval(cfg.interval_default),
+               int(cfg.zone_boundary_m), int(cfg.zone_boundary_n),
+               fmt_interval(cfg.interval_stage1), fmt_interval(cfg.cooldown_zone1),
+               int(cfg.zone_boundary_m) - 1, fmt_interval(cfg.interval_stage2),
+               fmt_interval(cfg.cooldown_zone2)))
         queue_dead_alerted = False   # 0/0 警报只发一次，恢复正常后重置
         dead_streak = 0              # 连续识别到 0 的次数
 
@@ -1788,13 +1922,12 @@ class Monitor(object):
                     queue_dead_alerted = False
                     log("识别到正常名次 %d，卡死警报标志已重置。" % count)
 
-            stage, interval = resolve_stage(count, cfg)
+            stage, interval = zone_for_count(count, cfg)
             stage_label = {
                 "retry": "识别失败",
-                STAGE_DEFAULT: "默认档",
-                STAGE_ONE: "第一档",
-                STAGE_TWO: "第二档",
-                STAGE_THREE: "第三档",
+                STAGE_DEFAULT: "默认区间",
+                STAGE_ZONE1: "区间 1",
+                STAGE_ZONE2: "区间 2",
                 STAGE_FINAL: "最终档",
             }.get(stage, stage)
 
@@ -1815,14 +1948,74 @@ class Monitor(object):
                 "next_label": fmt_interval(interval),
             })
 
-            # --- 名次回升后重新武装提醒（阈值可配置）---
+            # --- 排队动态：前进 / 被插队 ---
+            delta = 0
+            direction = ""
+            if count is not None and prev_count is not None and count != prev_count:
+                # 名次变小 = 前进（5 -> 4 => delta -1）
+                delta = count - prev_count
+                if delta < 0:
+                    direction = "前进"
+                    log("[动态] 前进 (%d) (当前 %d 人)" % (delta, count))
+                else:
+                    direction = "后退"
+                    log("[动态] 被插队 (+%d) (当前 %d 人)" % (delta, count))
             if count is not None:
-                if tier1 and should_reset(count, op1, tier1):
-                    alerted_1 = False
-                if tier2 and should_reset(count, op2, tier2):
-                    alerted_2 = False
-                if tier3 and should_reset(count, op3, tier3):
-                    alerted_3 = False
+                prev_count = count
+            if delta:
+                self._event("dynamics", {"delta": delta,
+                                         "direction": direction})
+
+            # --- 模式 A：节点触发（命中即推，不受冷却限制）---
+            node_fired = False
+            if count is not None:
+                for idx in range(3):
+                    value = node_values[idx]
+                    if not node_enabled[idx] or value <= 0:
+                        continue
+                    if idx < 2 and value <= 1:
+                        continue
+                    if count == value:
+                        if not node_alerted[idx]:
+                            node_alerted[idx] = True
+                            if idx == 0:
+                                tpl = (cfg.notify_title_t1, cfg.notify_content_t1)
+                            elif idx == 1:
+                                tpl = (cfg.notify_title_t2, cfg.notify_content_t2)
+                            else:
+                                tpl = (cfg.notify_title_1, cfg.notify_content_1)
+                            title, content = render_text(
+                                tpl[0], tpl[1], count,
+                                delta if cfg.node_attach_dynamics else None,
+                                direction if cfg.node_attach_dynamics else "")
+                            notify(title, content, no_notify, cfg=cfg)
+                            node_fired = True
+                            # 节点已推过，把当前区间的冷却一并刷新，
+                            # 避免同一轮/紧接着又推一条区间消息。
+                            if stage in (STAGE_ZONE1, STAGE_ZONE2):
+                                zone_last_push[stage] = time.time()
+                            log("节点触发：== %d 人，已推送" % value)
+                            if idx == 2:
+                                log("已到 1 号位，脚本自动停止。")
+                                return "已到 1 号位"
+                    else:
+                        node_alerted[idx] = False
+
+            # --- 模式 B：区间轮询 + 推送冷却 ---
+            if (count is not None and not node_fired
+                    and stage in (STAGE_ZONE1, STAGE_ZONE2)):
+                cooldown = (cfg.cooldown_zone1 if stage == STAGE_ZONE1
+                            else cfg.cooldown_zone2)
+                now = time.time()
+                last = zone_last_push.get(stage, 0)
+                if now - last >= max(0, cooldown):
+                    zone_last_push[stage] = now
+                    title, content = render_text(cfg.notify_title,
+                                                 cfg.notify_content, count,
+                                                 delta, direction)
+                    notify(title, content, no_notify, cfg=cfg)
+                    log("%s 冷却到期，已推送（当前 %d 人，冷却 %s）"
+                        % (stage_label, count, fmt_interval(cooldown)))
 
             # --- 进服检测 ---
             if (detector is not None and not manual
@@ -1838,44 +2031,6 @@ class Monitor(object):
                     notify(title, content, no_notify, cfg=cfg)
                     log("判定已进入服务器，脚本自动停止。")
                     return "已进入服务器（画面匹配）"
-
-            # --- 提醒判断（每档一次，离开档位后重新武装）---
-            if count == 1:
-                # 已经到 1 了，只发一次到号提醒（不再补发两档普通提醒）
-                alerted_1 = True
-                alerted_2 = True
-                alerted_3 = True
-                title, content = render_text(cfg.notify_title_1,
-                                             cfg.notify_content_1, count)
-                notify(title, content, no_notify, cfg=cfg)
-                log("已到 1 号位，脚本自动停止。")
-                return "已到 1 号位"
-            else:
-                # 同一轮只发最紧急的一条：先判第二档，命中就不再补发第一档
-                if (count is not None and tier3 and not alerted_3
-                        and compare(count, op3, tier3)):
-                    alerted_3 = True
-                    alerted_2 = True
-                    alerted_1 = True
-                    title, content = render_text(cfg.notify_title_t3,
-                                                 cfg.notify_content_t3, count)
-                    notify(title, content, no_notify, cfg=cfg)
-                    log("触发第三档提醒（%s %d 人，当前 %d）" % (op3, tier3, count))
-                elif (count is not None and tier2 and not alerted_2
-                        and compare(count, op2, tier2)):
-                    alerted_2 = True
-                    alerted_1 = True
-                    title, content = render_text(cfg.notify_title_t2,
-                                                 cfg.notify_content_t2, count)
-                    notify(title, content, no_notify, cfg=cfg)
-                    log("触发第二档提醒（%s %d 人，当前 %d）" % (op2, tier2, count))
-                elif (count is not None and tier1 and not alerted_1
-                        and compare(count, op1, tier1)):
-                    alerted_1 = True
-                    title, content = render_text(cfg.notify_title_t1,
-                                                 cfg.notify_content_t1, count)
-                    notify(title, content, no_notify, cfg=cfg)
-                    log("触发第一档提醒（%s %d 人，当前 %d）" % (op1, tier1, count))
 
             if simulating:
                 log("【模拟】跳过等待 %d 秒" % interval)

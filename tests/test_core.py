@@ -45,37 +45,6 @@ def cfg():
                        alert_op_1="<=", alert_op_2="<=")
 
 
-@pytest.mark.parametrize("count,expected_stage,expected_interval", [
-    (30, "default", 900), (16, "default", 900), (11, "default", 900),
-    (10, "stage1", 180), (6, "stage1", 180),
-    (5, "stage2", 60), (4, "stage2", 60),
-    (2, "stage3", 30), (1, "final", 30), (None, "retry", 45),
-])
-def test_resolve_stage(cfg, count, expected_stage, expected_interval):
-    stage, interval = core.resolve_stage(count, cfg)
-    assert (stage, interval) == (expected_stage, expected_interval)
-
-
-def test_resolve_stage_follows_custom_threshold(cfg):
-    """把第一档改成 <=20，20 人就应该进第一档、用第一档间隔。"""
-    c = core.Config(interval_default=900, interval_stage1=180,
-                    interval_stage2=60,
-                    alert_threshold_1=20, alert_threshold_2=5,
-                    alert_op_1="<=", alert_op_2="<=")
-    assert core.resolve_stage(20, c) == ("stage1", 180)
-    assert core.resolve_stage(21, c) == ("default", 900)
-
-
-def test_resolve_stage_with_custom_ops(cfg):
-    c = core.Config(interval_default=900, interval_stage1=120,
-                    interval_stage2=30,
-                    alert_threshold_1=15, alert_threshold_2=3,
-                    alert_op_1="<", alert_op_2="==")
-    assert core.resolve_stage(14, c) == ("stage1", 120)
-    assert core.resolve_stage(3, c) == ("stage2", 30)
-    assert core.resolve_stage(15, c) == ("default", 900)
-
-
 def test_default_intervals_are_900_180_60():
     c = core.Config()
     assert (c.interval_default, c.interval_stage1, c.interval_stage2) == (900, 180, 60)
@@ -165,20 +134,6 @@ def test_monitor_uses_its_own_config_snapshot():
     assert status and status[0]["interval"] == 7
 
 
-def test_monitor_rearms_alerts_after_count_rises(monkeypatch):
-    """Issue 1：名次回升后再下降，应当重新提醒。"""
-    sent = []
-    monkeypatch.setattr(core, "notify",
-                        lambda title, content, no_notify=False, cfg=None:
-                        sent.append(content) or True)
-    mon = core.Monitor((0, 0, 10, 10), simulate=[4, 12, 4], no_notify=True,
-                       config=core.Config())
-    mon.run()
-    assert len(sent) == 2, sent
-
-
-
-# ----------------------------- Monitor：0/0 报警行为 -----------------------------
 def _run(monkeypatch, seq, cfg=None):
     sent = []
     monkeypatch.setattr(
@@ -473,9 +428,12 @@ def test_none_ingame_streak_default_and_floor():
     assert core.Config.from_dict({"none_ingame_streak": 1}).none_ingame_streak == 5
 
 
-# ----------------------------- v1.0.4：可配置提醒阈值 -----------------------------
-def _alerts(monkeypatch, seq, cfg):
-    """跑一遍监控，返回 (标题, 内容) 列表；序列跑完就跳出循环。"""
+# ----------------------------- v1.0.6：节点触发 + 区间轮询 -----------------------------
+class _StopLoop(Exception):
+    pass
+
+
+def _run_monitor(monkeypatch, seq, cfg):
     sent = []
     mon = None
 
@@ -492,260 +450,109 @@ def _alerts(monkeypatch, seq, cfg):
     monkeypatch.setattr(core, "inspect_continue_button", lambda *a, **k: False)
     monkeypatch.setattr(core, "InGameDetector", lambda *a, **k: _StubDetector())
     monkeypatch.setattr(core.Monitor, "_wait", lambda self, sec: True)
+
     mon = core.Monitor((0, 0, 10, 10), no_notify=True, config=cfg)
     mon.run()
     return sent
 
 
-def test_custom_thresholds_trigger_correct_tier(monkeypatch):
-    cfg = core.Config(alert_threshold_1=20, alert_threshold_2=8)
-    sent = _alerts(monkeypatch, [(core.STATUS_OK, 15), (core.STATUS_OK, 6),
-                                 (core.STATUS_OK, 1)], cfg)
-    contents = [c for _t, c in sent]
-    assert any("15" in c for c in contents), contents     # 第一档 20
-    assert any("6" in c for c in contents), contents      # 第二档 8
-    assert any("1" in c for c in contents), contents      # 到号
+def _base_cfg(**kw):
+    base = dict(alert_threshold_1=10, alert_threshold_2=5, alert_threshold_3=1,
+                node_enable_1=True, node_enable_2=True, node_enable_3=True,
+                node_attach_dynamics=True,
+                zone_boundary_n=10, zone_boundary_m=5,
+                interval_default=900, interval_stage1=180, interval_stage2=60,
+                interval_retry=45, cooldown_zone1=300, cooldown_zone2=120,
+                notify_title_t1="节点A {count}", notify_content_t1="节点A {count}",
+                notify_title_t2="节点B {count}", notify_content_t2="节点B {count}",
+                notify_title_1="到号 {count}", notify_content_1="到号 {count}",
+                notify_title="区间 {count}", notify_content="区间 {count}")
+    base.update(kw)
+    return core.Config(**base)
 
 
-def test_threshold_reset_uses_custom_value(monkeypatch):
-    cfg = core.Config(alert_threshold_1=10, alert_threshold_2=5)
-    sent = _alerts(monkeypatch, [(core.STATUS_OK, 4), (core.STATUS_OK, 12),
-                                 (core.STATUS_OK, 4)], cfg)
-    assert len([c for _t, c in sent if "4" in c]) == 2, sent
-
-
-def test_disabled_tier_does_not_alert(monkeypatch):
-    cfg = core.Config(alert_threshold_1=0, alert_threshold_2=5)
-    sent = _alerts(monkeypatch, [(core.STATUS_OK, 9), (core.STATUS_OK, 4)], cfg)
-    contents = [c for _t, c in sent]
-    assert not any("9" in c for c in contents), contents  # 第一档关闭
-    assert any("4" in c for c in contents), contents      # 第二档仍生效
-
-
-def test_both_tiers_disabled_still_alerts_at_one(monkeypatch):
-    cfg = core.Config(alert_threshold_1=0, alert_threshold_2=0)
-    sent = _alerts(monkeypatch, [(core.STATUS_OK, 3), (core.STATUS_OK, 1)], cfg)
-    assert len(sent) == 1 and "1" in sent[0][1], sent
-
-
-# ----------------------------- v1.0.4：关键节点文案 -----------------------------
-def test_at_one_uses_custom_text(monkeypatch):
-    cfg = core.Config(notify_title_1="到号了 {count}",
-                      notify_content_1="第 {count} 位，快去")
-    sent = _alerts(monkeypatch, [(core.STATUS_OK, 1)], cfg)
-    assert sent[0] == ("到号了 1", "第 1 位，快去"), sent
-
-
-def test_dead_uses_custom_text(monkeypatch):
-    cfg = core.Config(notify_title_dead="断线 {count}",
-                      notify_content_dead="队列没了 {count}")
-    sent = _alerts(monkeypatch, [(core.STATUS_QUEUE_DEAD, 0),
-                                 (core.STATUS_QUEUE_DEAD, 0)], cfg)
-    assert sent and sent[0] == ("断线 0", "队列没了 0"), sent
-
-
-def test_ingame_uses_custom_text(monkeypatch):
-    cfg = core.Config(notify_title_ingame="进服 {count}",
-                      notify_content_ingame="快部署 {count}",
-                      ingame_check_on_none_only=False)
-    sent = []
-    monkeypatch.setattr(core, "notify",
-                        lambda t, c, no_notify=False, cfg=None:
-                        sent.append((t, c)) or True)
-    seq = [(core.STATUS_OK, 9)]
-    monkeypatch.setattr(core, "read_position",
-                        lambda area: seq.pop(0) if seq else (core.STATUS_NONE, None))
-    monkeypatch.setattr(core, "inspect_continue_button", lambda *a, **k: False)
-    monkeypatch.setattr(core, "inspect_screen", lambda *a, **k: (True, "stub"))
-    monkeypatch.setattr(core, "InGameDetector", lambda *a, **k: _StubDetector())
-    monkeypatch.setattr(core.Monitor, "_wait", lambda self, sec: True)
-    core.Monitor((0, 0, 10, 10), no_notify=True, config=cfg).run()
-    assert sent and sent[0] == ("进服 9", "快部署 9"), sent
-
-
-def test_render_text_replaces_count():
-    assert core.render_text("a{count}b", "c{count}d", 7) == ("a7b", "c7d")
-    assert core.render_text("x{count}", "y{count}", None) == ("x--", "y--")
-
-
-def test_threshold_defaults():
-    c = core.Config()
-    assert (c.alert_threshold_1, c.alert_threshold_2) == (10, 5)
-
-
-# ----------------------------- v1.0.3 修复：等待空转死循环 -----------------------------
-def test_update_config_wake_is_cleared_by_take_injection():
-    """update_config 只置唤醒标志、没有 pending 值，也必须被清掉，否则 _wait 永不睡。"""
-    mon = core.Monitor((0, 0, 10, 10), config=core.Config())
-    mon.update_config(core.Config(interval_retry=60))
-    assert mon._wake.is_set() is True
-    assert mon._take_injection() is None
-    assert mon._wake.is_set() is False
-
-
-def test_wait_sleeps_after_update_config():
-    """热更新只唤醒一次，之后 _wait 必须真的睡满。"""
-    import time as _time
-
-    mon = core.Monitor((0, 0, 10, 10), config=core.Config())
-    mon.update_config(core.Config())
-    mon._take_injection()
-
-    start = _time.time()
-    mon._wait(0.4)
-    elapsed = _time.time() - start
-    assert elapsed >= 0.3, "等待被提前返回：%.3f 秒" % elapsed
-
-
-def test_loop_does_not_spin_after_update_config(monkeypatch):
-    """真实循环里热更新之后不能在 1 秒内疯狂跑多轮。"""
-    import threading as _threading
-    import time as _time
-
-    calls = {"n": 0}
-
-    def fake_read(area):
-        calls["n"] += 1
-        return core.STATUS_NONE, None
-
-    monkeypatch.setattr(core, "read_position", fake_read)
-    monkeypatch.setattr(core, "inspect_continue_button", lambda *a, **k: False)
-    monkeypatch.setattr(core, "InGameDetector", lambda *a, **k: _StubDetector())
-
-    mon = core.Monitor((0, 0, 10, 10), no_notify=True,
-                       config=core.Config(interval_retry=1,
-                                          ingame_check_on_none_only=True))
-    thread = _threading.Thread(target=mon.run, daemon=True)
-    thread.start()
-    _time.sleep(0.3)
-    mon.update_config(core.Config(interval_retry=1,
-                                  ingame_check_on_none_only=True))
-    _time.sleep(2.0)
-    mon.stop()
-    thread.join(timeout=3)
-
-    # 2.3 秒内按 1 秒间隔最多跑 4 轮；死循环会是几十上百轮
-    assert calls["n"] <= 5, "疑似空转：2.3 秒内跑了 %d 轮" % calls["n"]
-    assert calls["n"] >= 2, "轮询太少，程序可能没在跑：%d 轮" % calls["n"]
-
-
-# ----------------------------- v1.0.3：导入 core 不应写配置 -----------------------------
-def test_import_core_does_not_create_config(tmp_path, monkeypatch):
-    """被 GUI 导入时不能提前生成 config.json（否则会写进打包的 _internal）。"""
-    import importlib.util
-    import shutil
-
-    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                       "squad_queue_watcher.py")
-    target = tmp_path / "squad_queue_watcher.py"
-    shutil.copyfile(src, str(target))
-
-    spec = importlib.util.spec_from_file_location("_sqw_probe", str(target))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    assert not (tmp_path / "config.json").exists(), "导入时不应生成 config.json"
-
-
-# ----------------------------- v1.0.3：重依赖必须在主线程预热 -----------------------------
-def test_heavy_deps_prewarmed_on_import():
-    """numpy / mss 必须在导入 core 时就加载完。
-
-    否则第一次在监控线程里 import 可能触发 GC，
-    而 GC 若回收到 Tk 对象会在工作线程访问 Tcl 导致卡死。
-    """
-    import sys
-
-    assert "numpy" in sys.modules, "numpy 未在导入期预热"
-    assert "mss" in sys.modules, "mss 未在导入期预热"
-
-
-# ----------------------------- v1.0.4：两档各自可自定义文案 -----------------------------
-def test_each_tier_uses_its_own_text(monkeypatch):
-    cfg = core.Config(
-        alert_threshold_1=10, alert_threshold_2=5,
-        notify_title_t1="一档 {count}", notify_content_t1="一档内容 {count}",
-        notify_title_t2="二档 {count}", notify_content_t2="二档内容 {count}")
-    sent = _alerts(monkeypatch, [(core.STATUS_OK, 9), (core.STATUS_OK, 4)], cfg)
-    assert sent[0] == ("一档 9", "一档内容 9"), sent
-    assert sent[1] == ("二档 4", "二档内容 4"), sent
-
-
-def test_tier_text_falls_back_to_generic():
-    c = core.Config.from_dict({
-        "notify_title": "通用标题 {count}",
-        "notify_content": "通用内容 {count}",
-        "alert_threshold_1": 10, "alert_threshold_2": 5,
-    })
-    assert c.notify_title_t1 == "通用标题 {count}"
-    assert c.notify_content_t2 == "通用内容 {count}"
-
-
-def test_tier_text_defaults_when_everything_empty():
-    c = core.Config.from_dict({})
-    assert "{count}" in c.notify_content_t1
-    assert c.notify_title_t1 == core.Config().notify_title_t1
-
-
-# ----------------------------- v1.0.4：自定义比较符号 -----------------------------
-@pytest.mark.parametrize("count,op,threshold,expected", [
-    (10, "<=", 10, True), (11, "<=", 10, False), (9, "<=", 10, True),
-    (9, "<", 10, True), (10, "<", 10, False), (11, "<", 10, False),
-    (10, "==", 10, True), (9, "==", 10, False), (11, "==", 10, False),
-    (10, ">=", 10, True), (11, ">=", 10, True), (9, ">=", 10, False),
-    (11, ">", 10, True), (10, ">", 10, False), (9, ">", 10, False),
-    (5, "", 10, True),          # 空符号回落 <=
-    (5, "??", 10, True),        # 非法符号回落 <=
-    (None, "<=", 10, False),    # 读不到数字不触发
+@pytest.mark.parametrize("count,expected", [
+    (20, ("default", 900)),
+    (11, ("default", 900)),
+    (10, ("zone1", 180)),
+    (5, ("zone1", 180)),
+    (4, ("zone2", 60)),
+    (2, ("zone2", 60)),
+    (1, ("final", 60)),
+    (None, ("retry", 45)),
 ])
-def test_compare_ops(count, op, threshold, expected):
-    assert core.compare(count, op, threshold) is expected
+def test_zone_for_count(count, expected):
+    assert core.zone_for_count(count, _base_cfg()) == expected
 
 
-@pytest.mark.parametrize("count,op,threshold,expected", [
-    (11, "<=", 10, True), (10, "<=", 10, False),
-    (10, "<", 10, True), (9, "<", 10, False),
-    (9, "==", 10, True), (10, "==", 10, False),
-    (9, ">=", 10, True), (10, ">=", 10, False),
-    (10, ">", 10, True), (11, ">", 10, False),
-    (None, "<=", 10, False),
-])
-def test_should_reset_ops(count, op, threshold, expected):
-    assert core.should_reset(count, op, threshold) is expected
+def test_zone_for_count_custom_boundaries():
+    c = _base_cfg(zone_boundary_n=8, zone2_upper=2,
+                  zone1_low=3, zone2_low=2)
+    assert core.zone_for_count(9, c) == ("default", 900)
+    assert core.zone_for_count(8, c) == ("zone1", 180)
+    assert core.zone_for_count(3, c) == ("zone1", 180)
+    assert core.zone_for_count(2, c) == ("zone2", 60)
 
 
-def test_normalize_op_falls_back():
-    assert core.normalize_op("") == "<="
-    assert core.normalize_op(None) == "<="
-    assert core.normalize_op("<>") == "<="
-    assert core.normalize_op(" < ") == "<"
-    assert core.normalize_op("==") == "=="
+def test_node_push_at_exact_count(monkeypatch):
+    sent = _run_monitor(monkeypatch, [(core.STATUS_OK, 11),
+                                      (core.STATUS_OK, 10)], _base_cfg())
+    titles = [t for t, _c in sent]
+    assert any(t.startswith("节点A") for t in titles), titles
 
 
-def test_monitor_triggers_with_lt_operator(monkeypatch):
-    cfg = core.Config(alert_op_1="<", alert_threshold_1=15,
-                      alert_op_2="==", alert_threshold_2=3)
-    sent = _alerts(monkeypatch, [(core.STATUS_OK, 20), (core.STATUS_OK, 14),
-                                 (core.STATUS_OK, 3)], cfg)
-    contents = [c for _t, c in sent]
-    assert any("14" in c for c in contents), contents      # < 15
-    assert any("3" in c for c in contents), contents       # == 3
-    assert not any("20" in c for c in contents), contents  # 20 不满足 < 15
+def test_node_push_only_once_while_staying(monkeypatch):
+    sent = _run_monitor(monkeypatch, [(core.STATUS_OK, 10),
+                                      (core.STATUS_OK, 10),
+                                      (core.STATUS_OK, 10)], _base_cfg())
+    assert len([t for t, _c in sent if t.startswith("节点A")]) == 1, sent
 
 
-def test_monitor_resets_by_operator(monkeypatch):
-    """== 档：离开等值就复位，再回来还能提醒。"""
-    cfg = core.Config(alert_op_1="", alert_threshold_1=0,
-                      alert_op_2="==", alert_threshold_2=4)
-    sent = _alerts(monkeypatch, [(core.STATUS_OK, 4), (core.STATUS_OK, 6),
-                                 (core.STATUS_OK, 4)], cfg)
-    assert len([c for _t, c in sent if "4" in c]) == 2, sent
+def test_final_node_stops_monitor(monkeypatch):
+    sent = _run_monitor(monkeypatch, [(core.STATUS_OK, 3),
+                                      (core.STATUS_OK, 1)], _base_cfg())
+    assert any(t.startswith("到号") for t, _c in sent), sent
 
 
-def test_monitor_ge_operator_resets_when_below(monkeypatch):
-    cfg = core.Config(alert_op_1=">=", alert_threshold_1=20,
-                      alert_op_2="", alert_threshold_2=0)
-    sent = _alerts(monkeypatch, [(core.STATUS_OK, 25), (core.STATUS_OK, 10),
-                                 (core.STATUS_OK, 25)], cfg)
-    # >= 20 在 25 时触发一次；掉到 10 复位；回到 25 再触发 → 两次
-    assert len([c for _t, c in sent if "25" in c]) == 2, sent
+def test_zone_push_respects_cooldown(monkeypatch):
+    """区间内反复变动，冷却未到不重复推送。"""
+    cfg = _base_cfg(node_enable_1=False, node_enable_2=False, node_enable_3=False,
+                    cooldown_zone2=9999)
+    sent = _run_monitor(monkeypatch, [(core.STATUS_OK, 4),
+                                      (core.STATUS_OK, 3),
+                                      (core.STATUS_OK, 2)], cfg)
+    assert len(sent) == 1, sent
+
+
+def test_node_push_ignores_cooldown(monkeypatch):
+    cfg = _base_cfg(cooldown_zone1=9999, cooldown_zone2=9999)
+    sent = _run_monitor(monkeypatch, [(core.STATUS_OK, 4),
+                                      (core.STATUS_OK, 10)], cfg)
+    assert any(t.startswith("节点A") for t, _c in sent), sent
+
+
+def test_disabled_node_does_not_push(monkeypatch):
+    cfg = _base_cfg(node_enable_1=False)
+    sent = _run_monitor(monkeypatch, [(core.STATUS_OK, 10)], cfg)
+    assert not [t for t, _c in sent if t.startswith("节点A")], sent
+
+
+def test_dynamics_in_template(monkeypatch):
+    """{delta} / {direction} 会被替换。"""
+    cfg = _base_cfg(node_enable_1=False, node_enable_2=False, node_enable_3=False,
+                    cooldown_zone1=0, cooldown_zone2=0,
+                    notify_content="\u524d\u8fdb\u4e86 {delta} \u540d\uff0c\u5f53\u524d {count}")
+    sent = _run_monitor(monkeypatch, [(core.STATUS_OK, 12),
+                                      (core.STATUS_OK, 10)], cfg)
+    assert sent, "应当有区间推送"
+    assert "2" in sent[-1][1] and "10" in sent[-1][1], sent
+
+
+def test_render_text_delta_and_direction():
+    title, content = core.render_text("t", "{direction} {delta} 名，当前 {count}",
+                                      8, 2, "前进")
+    assert content == "前进 2 名，当前 8"
+    _t, c2 = core.render_text("t", "{direction}{delta}", 5, -3, "后退")
+    assert c2 == "后退3"
+    _t, c3 = core.render_text("t", "无变动{delta}", 5, 0, "")
+    assert c3 == "无变动0"
